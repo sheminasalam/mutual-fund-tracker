@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "latest_nav_urls": [
+    "https://portal.amfiindia.com/spages/NAVAll.txt"
+  ],
+  "historical_nav_urls": [
+    "https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx?frmdt={date}"
+  ]
+}
