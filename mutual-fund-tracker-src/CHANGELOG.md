@@ -1,4 +1,32 @@
+
 # Changelog
+
+## v1.0.3
+- When deleting a CAMS/KFintech-imported historical transaction, remove it from the transaction ledger while preserving the statement-derived current holding units and invested value; manual and live SIP deletions continue to reverse their current financial effect.
+- Clarify imported-transaction deletion in the UI so users know the current statement balance is preserved.
+- Retain compact historical SIP blocks with exact `[actual_date, units, NAV]` allotment rows; amount, charges, folio and schedule metadata stay shared at block level.
+- Update the AI conversion prompt and import schema to reject schedule-only blocks for new output and prevent reconstruction of completed allotments from scheduled dates or looked-up NAVs.
+- Preserve backward compatibility for older schedule-only blocks, with an explicit import-preview warning when reconstruction is still required.
+- Show unit-reconciliation warnings only when the estimated NAV value difference exceeds ₹1,000 per fund; retain unit-difference diagnostics and all ledger calculations unchanged.
+- Add remote GitHub and manual AMFI NAV source configuration with locally cached last-known-good remote settings.
+- Validate latest and historical AMFI responses before accepting them; retry configured backup sources when a response is invalid.
+- Prevent HTML/no-data historical responses from poisoning the AMFI history cache; remove invalid cached reports automatically.
+- Add a persistent 60-minute minimum interval between historical requests for the same date and share one in-flight date download across fund lookups.
+- Keep the single-date `frmdt={date}` historical URL and leave MFAPI graph, transaction and SIP history paths unchanged.
+- Correct MTD returns to use the last available NAV before the current month; rebuild legacy same-month reference records and represent unavailable benchmarks as unavailable rather than zero.
+- Suppress portfolio MTD totals when included holdings do not share the same latest NAV date and prior-month benchmark date, avoiding mixed reporting periods.
+- Make PNG export NAV dates derive from the exported investor/fund rows rather than the global All Investors NAV date.
+- Add an all-holdings monthly grouped-bar chart with rupee profit/loss and Modified Dietz percentage return, independent of the selected line-chart funds.
+- Use separate labelled axes with a common zero baseline, positive green/blue bars, distinct dark/light red negative bars, exact bar labels, month detail tooltips, Partial/MTD tags, and horizontal scrolling.
+- Use a common valuation cutoff for the headline portfolio value, reflow the chart when its tab becomes visible, and make short periods fill the available width.
+- Treat synthetic initial records without a reliable initial_date as undated opening balances: suppress the affected month's return instead of counting them as external contributions or profit.
+- Allow the portfolio monthly chart to build when no individual line-chart funds or parameters are selected.
+- Keep the PWA web manifest version and cache-busting URL aligned with release v1.0.3.
+- Bump JavaScript and stylesheet cache-busting versions to v1.0.3.
+- Normalize legacy transaction unit signs for purchases, redemptions, and fund switches when rebuilding historical snapshots.
+- Rebuild stale daily snapshots after unit-ledger mismatches; retain historical monthly valuations when recorded current units still differ, while displaying a diagnostic warning and avoiding pre-ledger zero valuations.
+- Decouple the monthly portfolio bar chart from individual historical line graphs with its own period selector, build button, job/status API, and loading/warning state.
+- Bump frontend cache-busting URLs to v1.0.3-fix2 so browsers load the corrected monthly chart implementation.
 
 ## v1.0.2
 - Security: Export Portfolio PNG no longer writes to `/config/www` (publicly served at `/local/`). Exports are stored in `/config/mutual_fund_tracker/exports/`, served only through an authenticated endpoint or short-lived signed link, with random file names and 24-hour retention. The integration validates the app's export result (exact expected file, no symlinks, PNG only) before copying it.

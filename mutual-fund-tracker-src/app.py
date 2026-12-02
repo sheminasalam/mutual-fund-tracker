@@ -21,6 +21,10 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 from zoneinfo import ZoneInfo
+from urllib.request import HTTPRedirectHandler, build_opener
+
+import nav_source_manager as nav_sources
+import portfolio_monthly
 from concurrent.futures import ThreadPoolExecutor
 
 _LOGGER = logging.getLogger(__name__)
@@ -51,6 +55,24 @@ AMFI_NAV_URLS = [
 REFRESH_SECONDS = DEFAULT_REFRESH_SECONDS
 HTTP_TIMEOUT = 25
 HTTP_RETRIES = 3
+
+AMFI_REQUEST_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Accept': 'text/plain,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Referer': 'https://www.amfiindia.com/',
+}
+
+class _AMFIRedirectGuard(HTTPRedirectHandler):
+    def __init__(self, allowed_hosts):
+        super().__init__()
+        self.allowed_hosts = frozenset(str(host).lower() for host in allowed_hosts)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        destination = urlparse(newurl)
+        if destination.scheme != 'https' or (destination.hostname or '').lower() not in self.allowed_hosts:
+            raise URLError(f'Blocked AMFI redirect to unapproved destination: {newurl}')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 IMPORT_FORMAT_VERSION = 2
 SUPPORTED_IMPORT_FORMATS = {1, 2}
 MAX_IMPORT_FUNDS = 200
@@ -214,13 +236,21 @@ def normalize_profile(payload):
     }
 
 
-def request_bytes(url: str, timeout: int = HTTP_TIMEOUT, retries: int | None = None):
+def request_bytes(url: str, timeout: int = HTTP_TIMEOUT, retries: int | None = None, headers=None, allowed_redirect_hosts=None):
     last_exc = None
     attempts = HTTP_RETRIES if retries is None else max(1, int(retries))
+    request_headers = {'User-Agent': 'HomeAssistant-MutualFundTracker/0.1.35'}
+    if headers:
+        request_headers.update(dict(headers))
     for attempt in range(attempts):
         try:
-            req = Request(url, headers={'User-Agent': 'HomeAssistant-MutualFundTracker/0.1.35'})
-            with urlopen(req, timeout=timeout) as resp:
+            req = Request(url, headers=request_headers)
+            if allowed_redirect_hosts:
+                opener = build_opener(_AMFIRedirectGuard(allowed_redirect_hosts))
+                response = opener.open(req, timeout=timeout)
+            else:
+                response = urlopen(req, timeout=timeout)
+            with response as resp:
                 return resp.read()
         except (URLError, HTTPError, TimeoutError, OSError) as exc:
             last_exc = exc
@@ -1119,17 +1149,17 @@ class Database:
         for tx in transactions:
             if int(tx['id']) == int(transaction_id):
                 break
-            t = str(tx['txn_type'] or '')
+            t = str(tx['txn_type'] or '').strip().lower()
             u = float(tx['units'] or 0.0)
             a = abs(float(tx['amount'] or 0.0))
             if t in ('sip', 'lumpsum', 'buy', 'initial'):
-                units += u; invested += a
+                units += abs(u); invested += a
             elif t in ('sell', 'switch_out'):
                 outgoing = abs(u)
                 invested = Database._remaining_invested_after_outflow(units, invested, outgoing)
-                units += u
+                units -= outgoing
             elif t == 'switch_in':
-                units += u
+                units += abs(u)
             elif t == 'adjustment':
                 units += u; invested += float(tx['amount'] or 0.0)
             elif t == 'fee':
@@ -1146,11 +1176,11 @@ class Database:
         units = float(current_units or 0.0)
         invested = float(current_invested or 0.0)
         for tx in reversed(rows[target_index + 1:]):
-            t = str(tx['txn_type'] or '')
+            t = str(tx['txn_type'] or '').strip().lower()
             u = float(tx['units'] or 0.0)
             a = abs(float(tx['amount'] or 0.0))
             if t in ('sip', 'lumpsum', 'buy', 'initial'):
-                units -= u; invested -= a
+                units -= abs(u); invested -= a
             elif t in ('sell', 'switch_out'):
                 outgoing = abs(u)
                 if outgoing <= 1e-12:
@@ -1163,7 +1193,7 @@ class Database:
                 invested = invested * (pre_units / units)
                 units = pre_units
             elif t == 'switch_in':
-                units -= u
+                units -= abs(u)
             elif t == 'adjustment':
                 units -= u; invested -= float(tx['amount'] or 0.0)
             elif t == 'fee':
@@ -1180,17 +1210,17 @@ class Database:
         for tx in transactions:
             if int(tx['id']) == int(target_id):
                 continue
-            t = str(tx['txn_type'] or '')
+            t = str(tx['txn_type'] or '').strip().lower()
             u = float(tx['units'] or 0.0)
             a = abs(float(tx['amount'] or 0.0))
             if t in ('sip', 'lumpsum', 'buy', 'initial'):
-                units += u; invested += a
+                units += abs(u); invested += a
             elif t in ('sell', 'switch_out'):
                 outgoing = abs(u)
                 invested = Database._remaining_invested_after_outflow(units, invested, outgoing)
-                units += u
+                units -= outgoing
             elif t == 'switch_in':
-                units += u
+                units += abs(u)
             elif t == 'adjustment':
                 units += u; invested += float(tx['amount'] or 0.0)
             elif t == 'fee':
@@ -1246,8 +1276,23 @@ class Database:
             tx_amount = abs(float(tx['amount'] or 0))
             current_units = float(hold['units'] or 0)
             current_invested = float(hold['invested'] or 0)
+            tx_source = str(tx['source'] or '').strip().lower()
+            # Imported history is reconciled against an authoritative closing
+            # balance from the CAMS/KFintech statement. Removing a suspect
+            # historical row must change the ledger, not today's statement
+            # balance. Older behaviour subtracted the deleted transaction from
+            # both, leaving the reconciliation difference unchanged and corrupting
+            # the statement-derived current units/cost value.
+            statement_history_sources = {
+                'import', 'compressed_sip', 'compact_sip_block',
+                'import_reconciled_sip',
+            }
+            preserve_statement_balance = tx_source in statement_history_sources
 
-            if txn_type in ('sip', 'lumpsum', 'buy', 'initial'):
+            if preserve_statement_balance:
+                new_units = current_units
+                new_invested = current_invested
+            elif txn_type in ('sip', 'lumpsum', 'buy', 'initial'):
                 new_units = current_units - tx_units
                 new_invested = current_invested - tx_amount
             elif txn_type in ('sell', 'switch_out'):
@@ -1331,7 +1376,9 @@ class Database:
                 'UPDATE holdings SET units=?, invested=?, updated_at=? WHERE id=?',
                 (max(0.0, new_units), max(0.0, new_invested), iso_now(), holding_id)
             )
-            return dict(updated or tx)
+            result = dict(updated or tx)
+            result['balance_preserved'] = bool(preserve_statement_balance)
+            return result
 
     def import_fund(self,payload,transactions):
         with self._lock, self.conn() as c:
@@ -2040,6 +2087,9 @@ def build_portfolio(db: Database, profile_id=None):
     }
     portfolio_cash = []
     portfolio_dates = []
+    month_change_incomplete = False
+    month_alignment_key = None
+    month_alignment_mismatch = False
     today = date.today()
     for fund in funds:
         units = float(fund['units'] or 0)
@@ -2053,11 +2103,19 @@ def build_portfolio(db: Database, profile_id=None):
         month_value = units * float(month_nav) if month_nav is not None else 0.0
         year_value = units * float(year_nav) if year_nav is not None else 0.0
         day_change = value - prev_value if nav is not None and prev is not None else 0.0
-        month_change = value - month_value if nav is not None and month_nav is not None else 0.0
+        month_change = value - month_value if nav is not None and month_nav is not None else None
         year_change = value - year_value if nav is not None and year_nav is not None else 0.0
         profit = value - invested
         day_pct = (day_change / prev_value * 100.0) if prev_value else None
-        month_pct = (month_change / month_value * 100.0) if month_value else None
+        month_pct = (month_change / month_value * 100.0) if month_change is not None and month_value else None
+        if month_change is None or not fund['last_nav_date'] or not fund['month_nav_date']:
+            month_change_incomplete = True
+        else:
+            current_month_alignment = (str(fund['last_nav_date']), str(fund['month_nav_date']))
+            if month_alignment_key is None:
+                month_alignment_key = current_month_alignment
+            elif month_alignment_key != current_month_alignment:
+                month_alignment_mismatch = True
         total_profit_pct = (profit / invested * 100.0) if invested else None
         txns = db.transactions(fund['id'])
         cfs = []
@@ -2081,7 +2139,10 @@ def build_portfolio(db: Database, profile_id=None):
         total['invested'] += invested
         total['profit'] += profit
         total['day_change'] += day_change
-        total['month_change'] += month_change
+        if month_change is None:
+            month_change_incomplete = True
+        else:
+            total['month_change'] += month_change
         total['year_change'] += year_change
         classification = classify_scheme_metadata(fund['scheme_name'], fund['scheme_category'], fund['scheme_type'])
         rows.append({
@@ -2093,11 +2154,14 @@ def build_portfolio(db: Database, profile_id=None):
             'nav_date': fund['last_nav_date'], 'previous_nav': fmt_num(prev, 4) if prev is not None else None,
             'value': fmt_num(value), 'day_change': fmt_num(day_change), 'day_pct': fmt_num(day_pct),
             'month_change': fmt_num(month_change), 'month_pct': fmt_num(month_pct), 'year_change': fmt_num(year_change),
+            'month_nav_date': fund['month_nav_date'],
             'profit': fmt_num(profit), 'profit_pct': fmt_num(total_profit_pct),
             'xirr': fmt_num(fund_xirr * 100 if fund_xirr is not None else None),
             'last_sip_cycle': fund['last_sip_cycle'], 'last_sip_nav_date': fund['last_sip_nav_date'],
             'error': fund['last_error']
         })
+    if month_change_incomplete or month_alignment_mismatch:
+        total['month_change'] = None
     total_pct = (total['profit'] / total['invested'] * 100.0) if total['invested'] else None
     portfolio_x = None
     if portfolio_cash and any(v < 0 for v in portfolio_cash) and total['value'] > 0:
@@ -2175,7 +2239,36 @@ class Tracker:
         threading.Thread(target=self._holiday_refresh_loop, daemon=True).start()
         threading.Thread(target=self._nifty_state_writer_loop, daemon=True).start()
         threading.Thread(target=self._market_status_loop, daemon=True).start()
-        threading.Thread(target=self._prefetch_nav_reference_cache, daemon=True).start()
+        threading.Thread(target=self._nav_config_refresh_loop, daemon=True).start()
+
+    def _get_nav_source_config(self, force=False):
+        config = nav_sources.get_config(self.db, force=force, check_remote=force)
+        fingerprint = json.dumps(config, sort_keys=True, separators=(',', ':'))
+        previous = getattr(self, '_nav_source_config_fingerprint', None)
+        if previous is not None and previous != fingerprint:
+            # URL changes invalidate only in-memory feed snapshots/catalogue caches.
+            self._latest_nav_snapshot = None
+            self._latest_nav_snapshot_at = 0.0
+            self._latest_nav_snapshot_all_schemes = False
+            self._amfi_catalog = None
+            self._amfi_catalog_at = 0.0
+        self._nav_source_config_fingerprint = fingerprint
+        return config
+
+    def _nav_config_refresh_loop(self):
+        # First load config, then warm reference cache; check again every six hours.
+        first_check = True
+        while True:
+            try:
+                nav_sources.get_config(self.db, check_remote=True)
+                self._get_nav_source_config(force=False)
+            except Exception as exc:
+                _LOGGER.warning('Remote NAV configuration check failed: %s', exc)
+            if first_check:
+                first_check = False
+                # Keep startup prefetch asynchronous so it cannot postpone the six-hour schedule.
+                threading.Thread(target=self._prefetch_nav_reference_cache, daemon=True).start()
+            time.sleep(nav_sources.REMOTE_CONFIG_CHECK_SECONDS)
 
     def invalidate_graph_snapshots(self, holding_id, from_date=None):
         '''Invalidate derived graph snapshots after a financial transaction change.'''
@@ -2225,18 +2318,22 @@ class Tracker:
 
     @staticmethod
     def _snapshot_txn_transition(state, tx):
-        '''Apply the same transaction semantics used by add_transaction().'''
-        t=str(tx['txn_type'] or '');amount=abs(float(tx['amount'] or 0));units=float(tx['units'] or 0)
-        if t in ('sip','buy','lumpsum','initial'):state['units']+=units;state['invested']+=amount
-        elif t=='sell':
-            state['invested']=Database._remaining_invested_after_outflow(state['units'],state['invested'],abs(units))
-            state['units']+=units if units<0 else -units
-        elif t=='switch_in':state['units']+=units
-        elif t=='switch_out':
-            state['invested']=Database._remaining_invested_after_outflow(state['units'],state['invested'],abs(units))
-            state['units']+=units
-        elif t=='adjustment':state['units']+=units;state['invested']+=amount
-        elif t=='fee':state['invested']+=amount
+        '''Apply ledger position changes independent of legacy unit sign conventions.'''
+        t = str(tx['txn_type'] or '').strip().lower()
+        amount = abs(float(tx['amount'] or 0))
+        units = float(tx['units'] or 0)
+        state['units'] += portfolio_monthly.position_unit_delta(t, units)
+        if t in ('sip', 'buy', 'lumpsum', 'initial'):
+            state['invested'] += amount
+        elif t in ('sell', 'switch_out'):
+            state['invested'] = Database._remaining_invested_after_outflow(
+                state['units'] - portfolio_monthly.position_unit_delta(t, units),
+                state['invested'], abs(units)
+            )
+        elif t == 'adjustment':
+            state['invested'] += float(tx['amount'] or 0.0)
+        elif t == 'fee':
+            state['invested'] += amount
 
     def _graph_snapshot_needs_build(self, holding_id,start_date,end_date):
         with self.db.conn() as c:
@@ -2307,9 +2404,8 @@ class Tracker:
             except Exception:continue
             f=self.db.get_fund(fid)
             if f and (profile_id is None or int(f['profile_id'])==int(profile_id)):selected.append(f)
-        if not selected:raise ValueError('Select at least one fund')
         params=[p for p in parameters if p in {'total_value','total_invested','day_change','profit_pct'}]
-        if not params:raise ValueError('Select at least one graph parameter')
+        # Parameters only control optional individual-fund line-chart series.
         ranges=[];unique={};warnings=[]
         for f in selected:
             start,end=self.graph_period_range(f['id'],period);ranges.append((f,start,end));unique[(str(f['scheme_code']),start,end)]=(str(f['scheme_code']),start,end)
@@ -2319,6 +2415,7 @@ class Tracker:
                 try:fut.result()
                 except Exception as exc:warnings.append(f'Historical NAV fetch failed: {exc}')
         series=[]
+        single_stats={}
         for f,start,end in ranges:
             try:
                 if self._graph_snapshot_needs_build(f['id'],start,end):self.build_graph_snapshots(f['id'],start,end)
@@ -2351,6 +2448,11 @@ class Tracker:
                     series_item['statistics']=single_stats[series_item['parameter']]
         return {'period':period,'parameters':params,'series':series,'warnings':warnings,'generated_at':iso_now(),'holding_count':len(selected),'statistics':single_stats}
 
+    def generate_portfolio_monthly_dataset(self, profile_id, period):
+        """Return portfolio-level monthly performance for every holding in a profile."""
+        return portfolio_monthly.generate_dataset(
+            self, profile_id, period, concurrency=GRAPH_NAV_CONCURRENCY
+        )
     def _get_ha_timezone(self):
         token = os.getenv('SUPERVISOR_TOKEN')
         if token:
@@ -3690,15 +3792,20 @@ class Tracker:
                 return self._amfi_catalog
             last_exc = None
             raw = None
-            for url in AMFI_NAV_URLS:
+            text = None
+            for url in self._get_nav_source_config()['latest_nav_urls']:
                 try:
-                    raw = request_bytes(url, timeout=30)
+                    candidate = request_bytes(url, timeout=30, retries=1, headers=AMFI_REQUEST_HEADERS, allowed_redirect_hosts=('portal.amfiindia.com',))
+                    candidate_text = candidate.decode('utf-8-sig', errors='replace')
+                    if not self._parse_amfi_latest_nav_text(candidate_text):
+                        raise ValueError('Latest NAV response contains no usable scheme records')
+                    raw, text = candidate, candidate_text
                     break
                 except Exception as exc:
                     last_exc = exc
+                    _LOGGER.warning('AMFI scheme catalogue source failed: %s: %s', url, exc)
             if raw is None:
                 raise RuntimeError(f'Unable to download AMFI scheme catalogue: {last_exc}')
-            text = raw.decode('utf-8-sig', errors='replace')
             by_code = {}
             by_isin = {}
             rows = []
@@ -4034,12 +4141,15 @@ class Tracker:
             import_nav_entries = None
             import_nav_snapshot = None
 
-            # Fetch one NAV history per fund and reuse it for all compact SIP blocks.
+            # Fetch historical NAV only for legacy schedule-only blocks. Exact compact allotment rows need no history lookup.
             history = fund.get('history') if import_version >= 2 else None
             blocks_preview = (history.get('sip_blocks') or []) if isinstance(history, dict) else []
             block_starts=[]
             for _b in blocks_preview if isinstance(blocks_preview,list) else []:
-                if isinstance(_b,dict) and _b.get('start_date'):
+                # New compact blocks carry exact allotment rows and require no NAV lookup.
+                # Only legacy schedule-only blocks (without `allotments`) need the old
+                # historical NAV reconstruction path.
+                if isinstance(_b,dict) and 'allotments' not in _b and _b.get('start_date'):
                     try: block_starts.append(parse_optional_date(_b.get('start_date')))
                     except Exception: pass
             try:
@@ -4068,9 +4178,8 @@ class Tracker:
                     'year_nav': ref['year_nav'], 'year_nav_date': ref['year_nav_date'],
                     'last_refresh': iso_now(), 'last_error': None,
                 }
-                # MFAPI remains deliberately available here only for specific
-                # historical transaction/SIP reconstruction. It is not used for
-                # previous/month/year reference NAVs.
+                # MFAPI is used here only for legacy schedule-only SIP-block compatibility.
+                # New compact allotment rows already contain their statement NAVs.
                 if block_starts:
                     nav_start = min(block_starts) - timedelta(days=10)
                     import_nav_entries = self._nav_entries_for_range(code, nav_start, nav_cache)
@@ -4080,14 +4189,12 @@ class Tracker:
                 if block_starts:
                     errors.append(f'{prefix}: could not fetch NAV history: {exc}')
 
-            # v2 compact history: recurring SIP blocks + exact irregular transactions.
+            # v2 compact history: exact SIP allotment rows grouped in sip_blocks + exact non-recurring transactions.
             if isinstance(history, dict):
-                # Exact SIP transactions take precedence over reconstructed compact SIP rows.
-                # A well-formed statement may contain both a sip_block covering a month and
-                # an exact transaction for that same month (for example, an exception or the
-                # latest SIP). Reconstructing that month as well would create two economic
-                # events with slightly different NAV/unit values. Track the exact SIP months
-                # up front so reconstruction only fills genuinely missing months.
+                # Legacy schedule-only SIP blocks can coexist with old exact SIP transaction
+                # rows. For that backward-compatible path only, track exact SIP months so the
+                # scheduled reconstruction does not create a second event for the same month.
+                # New-format blocks carry their own exact allotment rows and bypass this logic.
                 exact = history.get('transactions') or []
                 if not isinstance(exact, list):
                     errors.append(f'{prefix}: history.transactions must be an array')
@@ -4117,6 +4224,108 @@ class Tracker:
                     if not isinstance(block, dict):
                         errors.append(f'{prefix} SIP block {bidx}: must be an object')
                         continue
+                    # Current compact format: shared block metadata plus one compact
+                    # [actual_date, actual_units, actual_NAV] row per completed allotment.
+                    # These values are statement facts; do not reconstruct or replace them.
+                    if 'allotments' in block:
+                        allotments = block.get('allotments')
+                        if not isinstance(allotments, list) or not allotments:
+                            errors.append(f'{prefix} SIP block {bidx}: allotments must be a non-empty array')
+                            continue
+                        try:
+                            amount = parse_money(block.get('amount', 0))
+                            charges = parse_money(block.get('charges', 0))
+                            count = int(block.get('count', 0))
+                            start_date = parse_optional_date(block.get('start_date'))
+                            end_date = parse_optional_date(block.get('end_date'))
+                            sip_day = int(block.get('sip_day')) if block.get('sip_day') not in (None, '') else None
+                        except (ValueError, TypeError) as exc:
+                            errors.append(f'{prefix} SIP block {bidx}: {exc}')
+                            continue
+                        if (not math.isfinite(amount) or not math.isfinite(charges) or amount <= 0 or
+                                charges < 0 or count < 1 or not start_date or not end_date):
+                            errors.append(f'{prefix} SIP block {bidx}: finite positive amount, non-negative charges, count, start_date and end_date are required')
+                            continue
+                        if count != len(allotments):
+                            errors.append(f'{prefix} SIP block {bidx}: count {count} does not match {len(allotments)} allotment row(s)')
+                            continue
+                        if count > 600:
+                            errors.append(f'{prefix} SIP block {bidx}: maximum 600 allotments per block')
+                            continue
+                        if sip_day is not None and not (1 <= sip_day <= 31):
+                            errors.append(f'{prefix} SIP block {bidx}: sip_day must be 1-31 or null')
+                            continue
+                        block_folio = str(block.get('folio') or '').strip() or None
+                        if not block_folio:
+                            errors.append(f'{prefix} SIP block {bidx}: folio is required for allotment rows')
+                            continue
+                        parsed_rows = []
+                        row_error = None
+                        for ridx, row in enumerate(allotments, 1):
+                            try:
+                                if isinstance(row, (list, tuple)):
+                                    if len(row) != 3:
+                                        raise ValueError('compact allotment rows must have exactly [date, units, nav]')
+                                    row_date, row_units, row_nav = row
+                                    row_amount, row_charges, row_cashflow = amount, charges, None
+                                    row_folio, row_note = block_folio, 'Actual SIP allotment from compact statement block'
+                                elif isinstance(row, dict):
+                                    row_date = row.get('date')
+                                    row_units = row.get('units')
+                                    row_nav = row.get('nav')
+                                    row_amount = parse_money(row.get('amount', amount))
+                                    row_charges = parse_money(row.get('charges', charges))
+                                    row_cashflow = row.get('cashflow')
+                                    row_folio = str(row.get('folio') or block_folio or '').strip() or None
+                                    row_note = str(row.get('note') or 'Actual SIP allotment from compact statement block').strip()
+                                else:
+                                    raise ValueError('allotment row must be a compact array or object')
+                                row_date = parse_optional_date(row_date)
+                                if row_date is None:
+                                    raise ValueError('actual allotment date is required')
+                                row_units = parse_signed_float(row_units, 'units')
+                                row_nav = parse_signed_float(row_nav, 'nav')
+                                if not math.isfinite(row_units) or row_units <= 0:
+                                    raise ValueError('SIP allotment units must be a finite positive number')
+                                if not math.isfinite(row_nav) or row_nav <= 0:
+                                    raise ValueError('SIP allotment NAV must be a finite positive number')
+                                if not math.isfinite(row_amount) or row_amount <= 0:
+                                    raise ValueError('SIP allotment amount must be a finite positive number')
+                                if not math.isfinite(row_charges) or row_charges < 0:
+                                    raise ValueError('SIP allotment charges must be finite and non-negative')
+                                row_cashflow = portfolio_monthly.normalize_imported_cashflow(
+                                    'sip', row_amount, row_charges, row_cashflow
+                                )
+                                parsed_rows.append({
+                                    'txn_type': 'sip', 'txn_date': row_date.isoformat(),
+                                    'amount': float(row_amount), 'cashflow': float(row_cashflow),
+                                    'units': float(row_units), 'nav': float(row_nav),
+                                    'charges': float(row_charges), 'folio': row_folio,
+                                    'source': 'compact_sip_block', 'note': row_note,
+                                    'raw_type_text': 'sip',
+                                })
+                            except (ValueError, TypeError) as exc:
+                                row_error = f'{prefix} SIP block {bidx} allotment {ridx}: {exc}'
+                                break
+                        if row_error:
+                            errors.append(row_error)
+                            continue
+                        parsed_dates = [parse_optional_date(tx['txn_date']) for tx in parsed_rows]
+                        if parsed_dates != sorted(parsed_dates):
+                            errors.append(f'{prefix} SIP block {bidx}: allotment rows must be sorted by actual date')
+                            continue
+                        if start_date and start_date != parsed_dates[0]:
+                            errors.append(f'{prefix} SIP block {bidx}: start_date must equal the first actual allotment date')
+                            continue
+                        if end_date and end_date != parsed_dates[-1]:
+                            errors.append(f'{prefix} SIP block {bidx}: end_date must equal the last actual allotment date')
+                            continue
+                        normalized_txs.extend(parsed_rows)
+                        continue
+
+                    # Backward compatibility only: old compact blocks without allotment
+                    # rows require scheduled-day/NAV reconstruction. New AI output must
+                    # never use this legacy shape; flag it clearly in the import preview.
                     try:
                         amount = parse_money(block.get('amount', 0))
                         charges = parse_money(block.get('charges', 0))
@@ -4125,31 +4334,33 @@ class Tracker:
                         end_date = parse_optional_date(block.get('end_date'))
                         sip_day = int(block.get('sip_day')) if block.get('sip_day') not in (None, '') else (start_date.day if start_date else None)
                     except (ValueError, TypeError) as exc:
-                        errors.append(f'{prefix} SIP block {bidx}: {exc}')
+                        errors.append(f'{prefix} legacy SIP block {bidx}: {exc}')
                         continue
                     if amount <= 0 or count < 1 or not start_date:
-                        errors.append(f'{prefix} SIP block {bidx}: amount, count and start_date are required')
+                        errors.append(f'{prefix} legacy SIP block {bidx}: amount, count and start_date are required')
                         continue
                     if count > 600:
-                        errors.append(f'{prefix} SIP block {bidx}: maximum 600 recurring SIPs per block')
+                        errors.append(f'{prefix} legacy SIP block {bidx}: maximum 600 recurring SIPs per block')
                         continue
                     if not sip_day or not (1 <= sip_day <= 31):
-                        errors.append(f'{prefix} SIP block {bidx}: sip_day must be 1-31')
+                        errors.append(f'{prefix} legacy SIP block {bidx}: sip_day must be 1-31')
                         continue
                     if end_date and end_date < start_date:
-                        errors.append(f'{prefix} SIP block {bidx}: end_date cannot be before start_date')
+                        errors.append(f'{prefix} legacy SIP block {bidx}: end_date cannot be before start_date')
                         continue
+                    warnings.append(
+                        f'{prefix} legacy SIP block {bidx} has no actual allotment rows; '
+                        'historical dates, NAVs and units are reconstructed from the SIP schedule. '
+                        'Reimport using compact blocks with allotments to preserve statement values.'
+                    )
                     try:
                         if progress_callback:
-                            progress_callback('Reconstructing SIP history', 18 + int((i - 1) / max(1, len(funds)) * 55), f'Reconstructing SIP history for {name or code}…')
+                            progress_callback('Reconstructing legacy SIP history', 18 + int((i - 1) / max(1, len(funds)) * 55), f'Reconstructing legacy SIP history for {name or code}…')
                         generated = self.historical_sip_transactions_from_entries(amount, sip_day, start_date, count, import_nav_entries) if import_nav_entries is not None else self.historical_sip_transactions(code, amount, sip_day, start_date, count)
-                        # Never let a compact historical SIP block reconstruct transactions
-                        # beyond the statement coverage date. Those recent missing occurrences
-                        # are handled separately by the explicit SIP reconciliation workflow.
                         if statement_to:
                             generated = [tx for tx in generated if (parse_optional_date(tx.get('txn_date')) or statement_to) <= statement_to]
                     except Exception as exc:
-                        errors.append(f'{prefix} SIP block {bidx}: could not reconstruct NAVs: {exc}')
+                        errors.append(f'{prefix} legacy SIP block {bidx}: could not reconstruct NAVs: {exc}')
                         continue
                     block_folio = self.db.normalize_folio(block.get('folio'))
                     filtered_generated = []
@@ -4160,10 +4371,6 @@ class Tracker:
                         except Exception:
                             tx_date = None
                         month_key = (tx_date.year, tx_date.month) if tx_date else None
-                        # If the statement provides an exact SIP transaction for this month
-                        # (and folio), keep the exact row and do not reconstruct another one.
-                        # If the exact row has no folio, a single-folio block is still safely
-                        # covered by the month-level fallback.
                         if month_key and (month_key in explicit_sip_months_no_folio or
                                           (block_folio and (month_key, block_folio) in explicit_sip_months)):
                             suppressed.append(tx_date.isoformat())
@@ -4172,18 +4379,18 @@ class Tracker:
                         tx['cashflow'] = -(float(tx['amount']) + charges)
                         tx['folio'] = str(block.get('folio') or '').strip() or None
                         tx['source'] = 'compressed_sip'
-                        tx['note'] = f'Compressed historical SIP block; scheduled day {sip_day}'
+                        tx['note'] = f'Legacy reconstructed SIP block; scheduled day {sip_day}'
                         filtered_generated.append(tx)
                     if suppressed:
-                        warnings.append(f'{prefix} SIP block {bidx}: {len(suppressed)} reconstructed SIP month(s) replaced by exact statement transaction(s)')
+                        warnings.append(f'{prefix} legacy SIP block {bidx}: {len(suppressed)} reconstructed SIP month(s) replaced by exact statement transaction(s)')
                     generated = filtered_generated
                     if end_date:
                         actual_end = parse_optional_date(generated[-1]['txn_date']) if generated else None
                         if actual_end and actual_end != end_date:
-                            warnings.append(f'{prefix} SIP block {bidx}: reconstructed last transaction is {actual_end.isoformat()}, statement block end_date is {end_date.isoformat()}')
+                            warnings.append(f'{prefix} legacy SIP block {bidx}: reconstructed last transaction is {actual_end.isoformat()}, statement block end_date is {end_date.isoformat()}')
                     normalized_txs.extend(generated)
                     if sip_day != start_date.day:
-                        warnings.append(f'{prefix} SIP block {bidx}: SIP schedule day {sip_day} differs from first observed transaction date {start_date.day}; using explicit sip_day')
+                        warnings.append(f'{prefix} legacy SIP block {bidx}: SIP schedule day {sip_day} differs from first observed transaction date {start_date.day}; using explicit sip_day')
 
             else:
                 # v1 compatibility: exact transaction arrays are still accepted.
@@ -4212,8 +4419,8 @@ class Tracker:
                     ttype = 'sip'
                 allowed = {'sip','lumpsum','buy','sell','switch_in','switch_out','adjustment','fee'}
                 if ttype not in allowed:
-                    warnings.append(f'{prefix} transaction {j}: unknown type {tx.get("type")!r}; imported as adjustment')
-                    ttype = 'adjustment'
+                    errors.append(f'{prefix} transaction {j}: unsupported type {tx.get("type")!r}; cannot safely determine its investor cashflow')
+                    continue
                 try:
                     amount = parse_signed_float(tx.get('amount', 0), 'amount')
                     units_delta = parse_signed_float(tx.get('units', 0), 'units')
@@ -4223,22 +4430,14 @@ class Tracker:
                 except (ValueError, TypeError) as exc:
                     errors.append(f'{prefix} transaction {j}: {exc}')
                     continue
-                cashflow = tx.get('cashflow')
-                if cashflow in (None, ''):
-                    if ttype in ('sip','lumpsum','buy'):
-                        cashflow = -(abs(amount) + charges)
-                    elif ttype == 'sell':
-                        cashflow = abs(amount) - charges
-                    elif ttype == 'fee':
-                        cashflow = -abs(amount)
-                    else:
-                        cashflow = 0.0
-                else:
-                    try:
-                        cashflow = parse_signed_float(cashflow, 'cashflow')
-                    except ValueError as exc:
-                        errors.append(f'{prefix} transaction {j}: {exc}')
-                        continue
+                raw_cashflow = tx.get('cashflow')
+                try:
+                    cashflow = portfolio_monthly.normalize_imported_cashflow(
+                        ttype, amount, charges, raw_cashflow
+                    )
+                except ValueError as exc:
+                    errors.append(f'{prefix} transaction {j}: invalid cashflow: {exc}')
+                    continue
                 if ttype in ('sip','lumpsum','buy') and units_delta < 0:
                     units_delta = abs(units_delta)
                 if ttype in ('sell','switch_out') and units_delta > 0:
@@ -4246,7 +4445,7 @@ class Tracker:
                 normalized_txs.append({
                     'txn_type': ttype, 'txn_date': td, 'amount': abs(amount) if ttype in ('sip','lumpsum','buy','sell') else amount,
                     'cashflow': float(cashflow), 'units': units_delta, 'nav': nav, 'charges': charges,
-                    'folio': str(tx.get('folio') or '').strip() or None, 'source': 'import', 'note': str(tx.get('note') or '').strip() or None
+                    'folio': str(tx.get('folio') or '').strip() or None, 'source': 'import', 'note': str(tx.get('note') or '').strip() or None, 'raw_type_text': raw_tx_type
                 })
 
             # De-duplicate only when a compact generated SIP overlaps an explicit row.
@@ -4300,10 +4499,49 @@ class Tracker:
                 errors.append(f'{prefix}: SIP day must be 1-31')
             sip_status = 'active' if sip_enabled else ('inactive' if sip_amount > 0 or sip_blocks else 'none')
 
-            # Flag mismatches between reconstructed history and closing units as warnings, not hard failures.
+            # Flag mismatches between reconstructed history and closing units as warnings,
+            # using the estimated rupee impact rather than an absolute unit count. The
+            # statement closing NAV is preferred; market value / units is the fallback.
             reconstructed_units = sum(float(t['units']) for t in normalized_txs if t['txn_type'] in ('sip','lumpsum','buy','switch_in','adjustment','sell','switch_out'))
-            if normalized_txs and abs(reconstructed_units - units) > 0.01:
-                warnings.append(f'{name}: imported transaction units ({reconstructed_units:.4f}) do not exactly match closing units ({units:.4f}); this can happen with switches, redemptions or incomplete statement history')
+            imported_unit_difference = abs(reconstructed_units - units)
+            closing_nav = None
+            try:
+                candidate_nav = float(cb.get('nav') or 0)
+                if candidate_nav > 0:
+                    closing_nav = candidate_nav
+            except (TypeError, ValueError, OverflowError):
+                pass
+            if closing_nav is None and units > 0:
+                try:
+                    candidate_market_value = float(cb.get('market_value') or 0)
+                    if candidate_market_value > 0:
+                        closing_nav = candidate_market_value / units
+                except (TypeError, ValueError, OverflowError, ZeroDivisionError):
+                    pass
+            if closing_nav is None and isinstance(import_nav_snapshot, dict):
+                try:
+                    candidate_nav = float(import_nav_snapshot.get('last_nav') or 0)
+                    if candidate_nav > 0:
+                        closing_nav = candidate_nav
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            imported_value_difference = portfolio_monthly.reconciliation_value_difference(
+                imported_unit_difference, closing_nav
+            )
+            if normalized_txs and (
+                imported_value_difference is None
+                or imported_value_difference > portfolio_monthly.RECONCILIATION_WARNING_THRESHOLD_VALUE
+            ):
+                value_detail = (
+                    f'estimated value difference ₹{imported_value_difference:,.2f} at NAV ₹{closing_nav:,.4f}'
+                    if imported_value_difference is not None
+                    else 'estimated value difference unavailable because a valid closing NAV is unavailable'
+                )
+                warnings.append(
+                    f'{name}: imported transaction units ({reconstructed_units:.4f}) differ from closing units '
+                    f'({units:.4f}; difference {imported_unit_difference:.4f} units; {value_detail}); '
+                    'review switches, redemptions or incomplete statement history'
+                )
 
             # Guarantee that every imported holding carries the comprehensive AMFI
             # reference snapshot even when its compact history has no SIP blocks.
@@ -5007,9 +5245,8 @@ class Tracker:
             if latest_dates:
                 global_latest = max(latest_dates)
                 previous_candidate = self._previous_nse_open_before(global_latest)
-                month_candidate = self._first_nse_open_on_or_after(
-                    date(global_latest.year, global_latest.month, 1), limit_date=global_latest
-                )
+                month_start = date(global_latest.year, global_latest.month, 1)
+                month_candidate = self._previous_nse_open_before(month_start)
                 year_candidate = self._first_nse_open_on_or_after(
                     date(global_latest.year, 1, 1), limit_date=global_latest
                 )
@@ -5084,120 +5321,153 @@ class Tracker:
         return snapshot
 
     def _amfi_history_snapshot_for_date(self, target_date, required_scheme_code=None):
-        """Return/cache the AMFI historical report for one date.
+        """Return a validated AMFI historical report, shared and cached per date.
 
-        A cached historical file is normally permanent, but a previously cached
-        partial/invalid report must not permanently hide a scheme that is present
-        in the current AMFI report. When a caller requires a specific scheme and
-        the cached snapshot does not contain a NAV for the requested date, re-fetch
-        that date from AMFI once per revalidation interval and replace the cache.
+        Failed/HTML responses are never written to the historical cache. A failed
+        date is held in a persistent 60-minute cooldown to protect AMFI from repeated
+        requests when many holdings need the same reference date.
         """
-        if not hasattr(self, '_amfi_history_snapshot_lock'):
-            self._amfi_history_snapshot_lock = threading.Lock()
-            self._amfi_history_snapshot_cache = {}
-            self._amfi_history_cache_revalidated_at = {}
-            self._amfi_history_cache_revalidation_failed_at = {}
-        elif not hasattr(self, '_amfi_history_cache_revalidated_at'):
-            self._amfi_history_cache_revalidated_at = {}
-        if not hasattr(self, '_amfi_history_cache_revalidation_failed_at'):
-            self._amfi_history_cache_revalidation_failed_at = {}
+        if not hasattr(self, '_amfi_history_download_lock'):
+            self._amfi_history_download_lock = threading.RLock()
+        with self._amfi_history_download_lock:
+            return self._amfi_history_snapshot_for_date_locked(
+                target_date, required_scheme_code=required_scheme_code
+            )
+
+    def _amfi_history_snapshot_for_date_locked(self, target_date, required_scheme_code=None):
         target = parse_optional_date(target_date)
         if not target:
             raise ValueError('Historical AMFI date is required')
         key = target.isoformat()
         required_code = str(required_scheme_code or '').strip()
-        now = time.monotonic()
-        cache_needs_revalidation = False
+        if not hasattr(self, '_amfi_history_snapshot_lock'):
+            self._amfi_history_snapshot_lock = threading.Lock()
+            self._amfi_history_snapshot_cache = {}
+        if not hasattr(self, '_amfi_history_cache_revalidated_at'):
+            self._amfi_history_cache_revalidated_at = {}
+        if not hasattr(self, '_amfi_history_cache_revalidation_failed_at'):
+            self._amfi_history_cache_revalidation_failed_at = {}
+
+        # NAVAll already contains the exact latest NAV when the requested reference
+        # date is the latest published date. Reuse it only on an exact date match.
+        if required_code:
+            latest_lock = getattr(self, '_latest_nav_snapshot_lock', None)
+            if latest_lock:
+                with latest_lock:
+                    latest_record = (self._latest_nav_snapshot or {}).get(required_code)
+            else:
+                latest_record = (getattr(self, '_latest_nav_snapshot', None) or {}).get(required_code)
+            if latest_record and latest_record[0] == target:
+                return {required_code: (target, float(latest_record[1]))}
+
+        now_mono = time.monotonic()
+        # A cached report is a fallback during the persistent per-date cooldown,
+        # not an unconditional hit. This lets revised AMFI records be picked up
+        # after one hour even when the requested scheme was present in the cache.
+        cached_snapshot = None
         with self._amfi_history_snapshot_lock:
-            cached = self._amfi_history_snapshot_cache.get(key)
-            if cached is not None:
-                if not required_code:
-                    return dict(cached)
-                cached_record = cached.get(required_code)
-                if cached_record is not None and cached_record[0] == target:
-                    return dict(cached)
-                last_revalidated = self._amfi_history_cache_revalidated_at.get(key, 0.0)
-                last_revalidation_failed = self._amfi_history_cache_revalidation_failed_at.get(key, 0.0)
-                cache_needs_revalidation = (last_revalidated <= 0.0 or (now - last_revalidated) >= AMFI_HISTORY_CACHE_REVALIDATION_SECONDS)
-                if not cache_needs_revalidation:
-                    if last_revalidation_failed > 0.0 and (now - last_revalidation_failed) < AMFI_HISTORY_CACHE_REVALIDATION_SECONDS:
-                        raise RuntimeError(f'AMFI historical cache revalidation failed for {key}; refusing to use an incomplete cached report for scheme {required_code}')
-                    return dict(cached)
+            memory_cached = self._amfi_history_snapshot_cache.get(key)
+            if memory_cached:
+                cached_snapshot = dict(memory_cached)
 
         cache_dir = DATA_DIR / 'amfi_nav_history_v2'
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = cache_dir / f'{key}.txt'
-        raw = None
-        cached_snapshot = None
+        raw_text = None
+        disk_snapshot = None
         if cache_path.exists():
             try:
-                raw = cache_path.read_text(encoding='utf-8-sig')
-                if raw and len(raw.strip()) >= 50:
-                    try:
-                        cached_snapshot = self._parse_amfi_history_text(raw)
-                    except Exception:
-                        cached_snapshot = None
-            except Exception:
-                raw = None
-
-        if cached_snapshot:
-            if not required_code:
-                with self._amfi_history_snapshot_lock:
-                    self._amfi_history_snapshot_cache[key] = dict(cached_snapshot)
-                return dict(cached_snapshot)
-            cached_record = cached_snapshot.get(required_code)
-            if cached_record is not None and cached_record[0] == target:
-                with self._amfi_history_snapshot_lock:
-                    self._amfi_history_snapshot_cache[key] = dict(cached_snapshot)
-                return dict(cached_snapshot)
-            with self._amfi_history_snapshot_lock:
-                last_revalidated = self._amfi_history_cache_revalidated_at.get(key, 0.0)
-                last_revalidation_failed = self._amfi_history_cache_revalidation_failed_at.get(key, 0.0)
-                if last_revalidated > 0.0 and (time.monotonic() - last_revalidated) < AMFI_HISTORY_CACHE_REVALIDATION_SECONDS:
-                    self._amfi_history_snapshot_cache[key] = dict(cached_snapshot)
-                    if last_revalidation_failed > 0.0 and (time.monotonic() - last_revalidation_failed) < AMFI_HISTORY_CACHE_REVALIDATION_SECONDS:
-                        raise RuntimeError(f'AMFI historical cache revalidation failed for {key}; refusing to use an incomplete cached report for scheme {required_code}')
-                    return dict(cached_snapshot)
-                self._amfi_history_cache_revalidated_at[key] = time.monotonic()
-            _LOGGER.warning(
-                'AMFI history cache for %s does not contain scheme %s; re-fetching the historical report',
-                key, required_code
-            )
-            raw = None
-
-        if not raw or len(raw.strip()) < 50 or cache_needs_revalidation or (required_code and cached_snapshot is None):
-            url = f'https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx?frmdt={target.strftime("%d-%b-%Y")}'
-            try:
-                raw = request_bytes(url, timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES).decode('utf-8-sig', errors='replace')
+                raw_text = cache_path.read_text(encoding='utf-8-sig')
+                prefix = raw_text.lstrip('\ufeff \r\n\t')[:2048].lower()
+                looks_html = (
+                    prefix.startswith('<!doctype') or prefix.startswith('<html') or
+                    '<html' in prefix or 'no data found on the basis' in prefix
+                )
+                if not looks_html and raw_text.strip():
+                    parsed = self._parse_amfi_history_text(raw_text)
+                    if parsed and any(record[0] == target for record in parsed.values()):
+                        disk_snapshot = parsed
+                if disk_snapshot is None:
+                    _LOGGER.warning('Removing invalid AMFI historical cache for %s', key)
+                    cache_path.unlink(missing_ok=True)
+                    raw_text = None
             except Exception as exc:
-                with self._amfi_history_snapshot_lock:
-                    self._amfi_history_cache_revalidation_failed_at[key] = time.monotonic()
-                raise RuntimeError(f'AMFI historical NAV fetch failed for {target.isoformat()}: {exc}')
-            if not raw.strip():
-                with self._amfi_history_snapshot_lock:
-                    self._amfi_history_cache_revalidation_failed_at[key] = time.monotonic()
-                raise RuntimeError(f'AMFI historical NAV file is empty for {target.isoformat()}')
-            try:
-                cache_tmp = cache_path.with_suffix('.tmp')
-                cache_tmp.write_text(raw, encoding='utf-8')
-                cache_tmp.replace(cache_path)
-            except Exception:
-                pass
+                _LOGGER.warning('Removing unreadable AMFI historical cache for %s: %s', key, exc)
+                try:
+                    cache_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raw_text = None
 
-        try:
-            snapshot = self._parse_amfi_history_text(raw)
-        except Exception as exc:
+        if disk_snapshot:
+            if cached_snapshot is None:
+                cached_snapshot = dict(disk_snapshot)
             with self._amfi_history_snapshot_lock:
-                self._amfi_history_cache_revalidation_failed_at[key] = time.monotonic()
-            raise RuntimeError(f'AMFI historical NAV file parse failed for {target.isoformat()}: {exc}')
-        if not snapshot:
-            with self._amfi_history_snapshot_lock:
-                self._amfi_history_cache_revalidation_failed_at[key] = time.monotonic()
-            raise RuntimeError(f'AMFI historical NAV file contains no usable rows for {target.isoformat()}')
+                self._amfi_history_snapshot_cache[key] = dict(disk_snapshot)
+
+        # A valid cached report may omit an individual scheme. Do not discard it
+        # merely because a revalidation request is temporarily unavailable.
+        remaining = nav_sources.history_cooldown_remaining(self.db, key)
+        if remaining > 0:
+            if cached_snapshot:
+                with self._amfi_history_snapshot_lock:
+                    self._amfi_history_snapshot_cache[key] = dict(cached_snapshot)
+                return dict(cached_snapshot)
+            raise RuntimeError(
+                f'AMFI historical NAV retry for {key} is rate-limited; '
+                f'next attempt in approximately {max(1, remaining // 60)} minute(s)'
+            )
+
+        nav_sources.mark_history_attempt(self.db, key)
+        errors = []
+        source_urls = self._get_nav_source_config()['historical_nav_urls']
+        for template in source_urls:
+            url = template.replace('{date}', target.strftime('%d-%b-%Y'))
+            try:
+                raw = request_bytes(
+                    url, timeout=HTTP_TIMEOUT, retries=1, headers=AMFI_REQUEST_HEADERS,
+                    allowed_redirect_hosts=('portal.amfiindia.com',)
+                )
+                text = raw.decode('utf-8-sig', errors='replace')
+                prefix = text.lstrip('\ufeff \r\n\t')[:2048].lower()
+                if (
+                    not text.strip() or prefix.startswith('<!doctype') or
+                    prefix.startswith('<html') or '<html' in prefix or
+                    'no data found on the basis' in prefix
+                ):
+                    raise ValueError('AMFI returned an HTML/no-data response instead of NAV records')
+                snapshot = self._parse_amfi_history_text(text)
+                if not snapshot or not any(record[0] == target for record in snapshot.values()):
+                    raise ValueError('AMFI historical response contains no valid NAV records for the requested date')
+
+                # Cache only after the content has passed parsing and date validation.
+                # A cache-write problem must not discard a valid NAV payload in memory.
+                try:
+                    cache_tmp = cache_path.with_suffix('.tmp')
+                    cache_tmp.write_text(text, encoding='utf-8')
+                    cache_tmp.replace(cache_path)
+                except OSError as cache_exc:
+                    _LOGGER.warning('Unable to persist valid AMFI history cache for %s: %s', key, cache_exc)
+                # Keep the persisted request timestamp after success as well. A valid report
+                # normally prevents another fetch; this timestamp also prevents repeated
+                # revalidation after a restart when the requested scheme is absent.
+                with self._amfi_history_snapshot_lock:
+                    self._amfi_history_cache_revalidated_at[key] = time.monotonic()
+                    self._amfi_history_cache_revalidation_failed_at.pop(key, None)
+                    self._amfi_history_snapshot_cache[key] = dict(snapshot)
+                return dict(snapshot)
+            except Exception as exc:
+                errors.append(f'{url}: {exc}')
+                _LOGGER.warning('AMFI historical NAV source failed for %s: %s', key, exc)
+
         with self._amfi_history_snapshot_lock:
-            self._amfi_history_cache_revalidation_failed_at.pop(key, None)
-            self._amfi_history_snapshot_cache[key] = dict(snapshot)
-        return dict(snapshot)
+            self._amfi_history_cache_revalidation_failed_at[key] = time.monotonic()
+            if cached_snapshot:
+                self._amfi_history_snapshot_cache[key] = dict(cached_snapshot)
+        if cached_snapshot:
+            return dict(cached_snapshot)
+        detail = '; '.join(errors) if errors else 'No historical source URLs are configured'
+        raise RuntimeError(f'AMFI historical NAV fetch failed for {key}: {detail}')
 
     def _previous_nse_open_before(self, value):
         for offset in range(1, 370):
@@ -5249,9 +5519,10 @@ class Tracker:
             scheme_code, previous_candidate, direction='backward'
         ) if previous_candidate else (None, None)
         month_start = date(latest_d.year, latest_d.month, 1)
-        month_candidate = self._first_nse_open_on_or_after(month_start, limit_date=latest_d)
+        # MTD starts from the last available scheme NAV strictly before this month.
+        month_candidate = self._previous_nse_open_before(month_start)
         month_d, month_nav = self._find_amfi_reference(
-            scheme_code, month_candidate, direction='forward', stop_date=latest_d
+            scheme_code, month_candidate, direction='backward'
         ) if month_candidate else (None, None)
         year_start = date(latest_d.year, 1, 1)
         year_candidate = self._first_nse_open_on_or_after(year_start, limit_date=latest_d)
@@ -5293,6 +5564,18 @@ class Tracker:
                     current_date = parse_optional_date(current['latest_nav_date'])
                     month_date = parse_optional_date(current['month_nav_date'])
                     year_date = parse_optional_date(current['year_nav_date'])
+                    month_start = date(latest_date.year, latest_date.month, 1)
+                    previous_date = parse_optional_date(current['previous_nav_date'])
+                    previous_reference_complete = (
+                        previous_date is not None and previous_date < latest_date and current['previous_nav'] is not None
+                    )
+                    month_reference_complete = (
+                        (month_date is None and current['month_nav'] is None) or
+                        (month_date is not None and month_date < month_start and current['month_nav'] is not None)
+                    )
+                    year_reference_complete = (
+                        year_date is not None and year_date <= latest_date and year_date.year == latest_date.year and current['year_nav'] is not None
+                    )
                     latest_value_matches = False
                     try:
                         latest_value_matches = math.isclose(float(current['latest_nav']), float(latest_record[1]), rel_tol=0.0, abs_tol=1e-12)
@@ -5300,26 +5583,30 @@ class Tracker:
                         latest_value_matches = False
                     complete = (
                         current_date == latest_date and latest_value_matches and
-                        current['previous_nav_date'] and current['previous_nav'] is not None and
-                        current['month_nav_date'] and current['month_nav'] is not None and
-                        current['year_nav_date'] and current['year_nav'] is not None and
-                        month_date is not None and month_date <= latest_date and month_date.year == latest_date.year and month_date.month == latest_date.month and
-                        year_date is not None and year_date <= latest_date and year_date.year == latest_date.year and
-                        parse_optional_date(current['previous_nav_date']) is not None and
-                        parse_optional_date(current['previous_nav_date']) < latest_date
+                        previous_reference_complete and
+                        month_reference_complete and
+                        year_reference_complete
                     )
                     if current_date and current_date > latest_date:
                         continue
                     if complete:
                         continue
 
-                # Safe migration path for an existing installation upgrading to this schema.
+                # Safe migration path: reuse an existing holding reference only when
+                # every populated baseline already conforms to the new date rules.
                 if current is None:
                     existing = next((f for f in self.db.all_funds() if str(f['scheme_code'] or '').strip() == code), None)
+                    existing_previous_date = parse_optional_date(existing['previous_nav_date']) if existing else None
+                    existing_month_date = parse_optional_date(existing['month_nav_date']) if existing else None
+                    existing_year_date = parse_optional_date(existing['year_nav_date']) if existing else None
+                    month_start = date(latest_date.year, latest_date.month, 1)
                     if existing and str(existing['last_nav_date'] or '') == latest_date.isoformat() and \
-                       existing['previous_nav'] is not None and existing['previous_nav_date'] and \
-                       existing['month_nav'] is not None and existing['month_nav_date'] and \
-                       existing['year_nav'] is not None and existing['year_nav_date']:
+                       existing['previous_nav'] is not None and existing_previous_date is not None and \
+                       existing_previous_date < latest_date and \
+                       existing_month_date is not None and existing_month_date < month_start and \
+                       existing['month_nav'] is not None and \
+                       existing['year_nav'] is not None and existing_year_date is not None and \
+                       existing_year_date <= latest_date and existing_year_date.year == latest_date.year:
                         updates.append({
                             'scheme_code': code,
                             'latest_nav_date': latest_date.isoformat(), 'latest_nav': float(existing['last_nav']),
@@ -5336,9 +5623,22 @@ class Tracker:
                 # continue so unrelated schemes can still update.
                 try:
                     record = self._compute_nav_reference(code, latest_record)
+                    month_start = date(latest_date.year, latest_date.month, 1)
                     for field in ('previous_nav_date', 'month_nav_date', 'year_nav_date'):
-                        if record.get(field) is None or record.get(field.replace('_date', '')) is None:
+                        value_field = field.replace('_date', '')
+                        reference_date = parse_optional_date(record.get(field))
+                        reference_value = record.get(value_field)
+                        if (reference_date is None) != (reference_value is None):
+                            raise RuntimeError(f'AMFI reference date/value pair is incomplete for scheme {code}: {field}')
+                        if field != 'month_nav_date' and reference_date is None:
                             raise RuntimeError(f'AMFI reference NAV unavailable for scheme {code}: {field}')
+                        if reference_date is not None:
+                            if field == 'previous_nav_date' and reference_date >= latest_date:
+                                raise RuntimeError(f'AMFI previous NAV is not before latest NAV for scheme {code}')
+                            if field == 'month_nav_date' and reference_date >= month_start:
+                                raise RuntimeError(f'AMFI MTD reference is not before month start for scheme {code}')
+                            if field == 'year_nav_date' and (reference_date > latest_date or reference_date.year != latest_date.year):
+                                raise RuntimeError(f'AMFI YTD reference is outside the latest NAV year for scheme {code}')
                     updates.append(record)
                 except Exception as exc:
                     if not continue_on_error:
@@ -5383,12 +5683,9 @@ class Tracker:
         return snapshot
 
     def request_latest_nav_snapshot(self, force=False, all_schemes=False):
-        """Fetch and cache the latest NAV snapshot from AMFI NAVAll.txt.
+        """Fetch a validated AMFI latest-NAV snapshot with configured fallbacks.
 
-        Historical NAV lookups continue to use the existing MFAPI endpoints. The
-        latest snapshot cache is intentionally limited to two hours. ``all_schemes``
-        is used by import so a brand-new holding that is not yet in the database is
-        still resolved from the same AMFI latest-NAV snapshot.
+        Historical graph, SIP and transaction NAV lookups remain on MFAPI.
         """
         now = time.monotonic()
         with self._latest_nav_snapshot_lock:
@@ -5399,24 +5696,33 @@ class Tracker:
             if not force and cache_usable and (now - cached_at) < NAV_SNAPSHOT_CACHE_SECONDS:
                 return dict(cached)
 
-        held_codes = None if all_schemes else {str(f['scheme_code'] or '').strip() for f in self.db.all_funds() if str(f['scheme_code'] or '').strip()}
+        held_codes = None if all_schemes else {
+            str(f['scheme_code'] or '').strip()
+            for f in self.db.all_funds()
+            if str(f['scheme_code'] or '').strip()
+        }
         last_exc = None
-        raw = None
-        for url in AMFI_NAV_URLS:
+        snapshot = None
+        for url in self._get_nav_source_config()['latest_nav_urls']:
             try:
-                raw = request_bytes(url, timeout=HTTP_TIMEOUT, retries=HTTP_RETRIES).decode('utf-8-sig', errors='replace')
-                if raw.strip():
-                    break
+                raw = request_bytes(
+                    url, timeout=HTTP_TIMEOUT, retries=1, headers=AMFI_REQUEST_HEADERS,
+                    allowed_redirect_hosts=('portal.amfiindia.com',)
+                ).decode('utf-8-sig', errors='replace')
+                prefix = raw.lstrip('\ufeff \r\n\t')[:2048].lower()
+                if prefix.startswith('<!doctype') or prefix.startswith('<html') or '<html' in prefix:
+                    raise ValueError('AMFI latest NAV source returned HTML instead of NAV data')
+                candidate = self._parse_amfi_latest_nav_text(raw, held_codes=held_codes)
+                if not candidate:
+                    raise ValueError('AMFI latest NAV endpoint returned no usable scheme records')
+                snapshot = candidate
+                break
             except Exception as exc:
                 last_exc = exc
-                _LOGGER.warning('AMFI latest NAV fetch failed from %s: %s', url, exc)
+                _LOGGER.warning('AMFI latest NAV source failed: %s: %s', url, exc)
 
-        if raw is None:
-            raise RuntimeError(f'AMFI latest NAV fetch failed: {last_exc}')
-
-        snapshot = self._parse_amfi_latest_nav_text(raw, held_codes=held_codes)
         if not snapshot:
-            raise RuntimeError('AMFI latest NAV endpoint returned no usable scheme records')
+            raise RuntimeError(f'AMFI latest NAV fetch failed: {last_exc or "no usable source response"}')
         with self._latest_nav_snapshot_lock:
             self._latest_nav_snapshot = dict(snapshot)
             self._latest_nav_snapshot_at = time.monotonic()
@@ -5899,7 +6205,8 @@ class Tracker:
 
             batch_ready = all(
                 fund['last_nav_date'] and
-                fund['month_nav'] is not None and fund['month_nav_date'] and
+                fund['previous_nav'] is not None and fund['previous_nav_date'] and
+                ((fund['month_nav'] is None and not fund['month_nav_date']) or (fund['month_nav'] is not None and fund['month_nav_date'])) and
                 fund['year_nav'] is not None and fund['year_nav_date']
                 for fund in funds
             )
@@ -6515,6 +6822,53 @@ SIP_PREVIEWS_LOCK = threading.Lock()
 GRAPH_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 GRAPH_JOBS = globals().get('GRAPH_JOBS', {})
 GRAPH_JOBS_LOCK = globals().get('GRAPH_JOBS_LOCK', threading.Lock())
+PORTFOLIO_MONTHLY_JOBS = globals().get('PORTFOLIO_MONTHLY_JOBS', {})
+PORTFOLIO_MONTHLY_JOBS_LOCK = globals().get('PORTFOLIO_MONTHLY_JOBS_LOCK', threading.Lock())
+
+def _start_portfolio_monthly_job(data):
+    job_id = uuid.uuid4().hex
+    job = {
+        'id': job_id, 'status': 'queued', 'progress': 0,
+        'stage': 'Queued', 'message': 'Preparing monthly portfolio performance…',
+        'result': None, 'error': None, 'created_at': iso_now(), 'updated_at': iso_now(),
+    }
+    with PORTFOLIO_MONTHLY_JOBS_LOCK:
+        PORTFOLIO_MONTHLY_JOBS[job_id] = job
+    GRAPH_EXECUTOR.submit(_run_portfolio_monthly_job, job_id, data)
+    return job
+
+def _update_portfolio_monthly_job(job_id, **updates):
+    with PORTFOLIO_MONTHLY_JOBS_LOCK:
+        job = PORTFOLIO_MONTHLY_JOBS.get(job_id)
+        if not job:
+            return
+        job.update(updates)
+        job['updated_at'] = iso_now()
+
+def _run_portfolio_monthly_job(job_id, data):
+    try:
+        _update_portfolio_monthly_job(
+            job_id, status='running', stage='Fetching history', progress=10,
+            message='Preparing historical NAV data…'
+        )
+        profile_raw = data.get('profile_id')
+        profile_id = None if profile_raw in (None, '', 'all', '0') else int(profile_raw)
+        period = str(data.get('period') or '1y')
+        _update_portfolio_monthly_job(
+            job_id, progress=40, message='Calculating monthly portfolio valuations…'
+        )
+        result = TRACKER.generate_portfolio_monthly_dataset(profile_id, period)
+        _update_portfolio_monthly_job(
+            job_id, status='completed', stage='Ready', progress=100,
+            message='Monthly portfolio performance ready.', result=result, error=None
+        )
+    except Exception as exc:
+        _LOGGER.exception('Monthly portfolio performance job failed')
+        _update_portfolio_monthly_job(
+            job_id, status='failed', stage='Failed', progress=100,
+            message='Unable to prepare monthly portfolio performance.',
+            error=str(exc), result=None
+        )
 
 def _start_graph_job(data):
     job_id=uuid.uuid4().hex
@@ -6841,7 +7195,7 @@ def _run_import_job(job_id, data):
 
 IMPORT_SCHEMA = {
     'format_version': IMPORT_FORMAT_VERSION,
-    'description': 'Compact Mutual Fund Tracker portfolio import. Includes investor identity plus compressed recurring SIP blocks and exact irregular transactions.',
+    'description': 'Mutual Fund Tracker portfolio import. Completed SIPs are compacted into sip_blocks with exact actual-date/unit/NAV allotment rows; completed allotments are never reconstructed.',
     'investor_fields': {
         'ref': 'Stable JSON-local identifier such as investor_1',
         'name': 'Full investor name from the statement',
@@ -6860,50 +7214,50 @@ IMPORT_SCHEMA = {
         'sip_status_note': 'If no SIP transaction appears in the previous completed month of the statement, the add-on will ask the user to confirm whether the SIP is still active.',
         'closing_balance': {'valuation_date': 'YYYY-MM-DD', 'units': 0, 'cost_value': 0, 'nav': 0, 'market_value': 0},
         'history': {
-            'sip_blocks': [{'amount':2500,'charges':0.12,'count':36,'start_date':'YYYY-MM-DD','end_date':'YYYY-MM-DD','sip_day':20,'folio':'123'}],
-            'transactions': [{'date':'YYYY-MM-DD','type':'lumpsum|buy|sell|switch_in|switch_out|adjustment|fee|sip','amount':0,'units':0,'nav':0,'charges':0,'cashflow':0,'folio':'','note':''}]
+            'sip_blocks': [{'amount':4999.75,'charges':0.25,'count':2,'start_date':'2021-03-10','end_date':'2021-03-25','sip_day':10,'folio':'123','allotments':[['2021-03-10',30.484,164.0096],['2021-03-25',29.463,169.6938]]}],
+            'transactions': [{'date':'YYYY-MM-DD','type':'lumpsum|buy|sell|switch_in|switch_out|adjustment|fee','amount':0,'units':0,'nav':0,'charges':0,'cashflow':0,'folio':'','note':''}]
         }
     }
 }
 
 
-IMPORT_PROMPT = r"""
-Convert the attached CAMS/KFintech Consolidated Account Statement into the COMPACT Mutual Fund Tracker JSON format below.
+IMPORT_PROMPT = r"""Convert the attached CAMS/KFintech Consolidated Account Statement into the COMPACT Mutual Fund Tracker JSON format below.
 
-The goal is to keep the JSON VERY SMALL. Do NOT output one JSON transaction object for every monthly SIP. Instead compress continuous monthly SIPs into sip_blocks.
+The goal is to keep the JSON SMALL without losing the actual completed allotment data. Group recurring SIPs into compact sip_blocks, but store every real allotment as a compact row inside its block. The add-on must not have to guess or reconstruct completed SIP dates, NAVs or units.
 
 IMPORTANT RULES:
-1. Return the complete JSON only inside ONE fenced Markdown code block labeled `json`. Do not add explanations, commentary, or any text before or after the code block. The code block is the PRIMARY and REQUIRED deliverable. The JSON inside the code block must be valid JSON only, with no Markdown or prose inside it. Use the code block's download/save control to make the JSON downloadable; do not rely on a separate file attachment.
+1. Return the complete JSON only inside ONE fenced Markdown code block labeled `json`. Do not add explanations, commentary, or any text before or after the code block. The JSON inside the code block must be valid JSON only, with no Markdown or prose inside it. Use the code block's download/save control to make the JSON downloadable; do not rely on a separate file attachment.
 2. Extract investor identity from the consolidated statement cover page. Put one or more investors in a top-level investors array. If the statement has one investor, use one object with ref="investor_1". If names/contact details differ and the statement clearly represents multiple investors, create separate investor objects.
 3. Preserve full investor name, all email IDs visible on the statement, phone/mobile, PAN when shown, and postal address. Do not invent missing details.
-4. One fund object per scheme_code per investor_ref. If the same scheme has multiple folios, consolidate them into one fund object for that investor and list all folios.
+4. One fund object per scheme per investor_ref. If the same scheme has multiple folios, consolidate them into one fund object for that investor and list all folios.
 5. Preserve the statement's scheme name, ISIN, folios, closing unit balance, Total Cost Value, valuation date, NAV and market value.
-6. For recurring monthly SIP series, use history.sip_blocks. Each block represents ONE SIP per month, for count consecutive months, from start_date to end_date.
-7. A sip_block MUST be split whenever the SIP amount changes, charges change materially, SIP schedule day changes, or another condition makes the series non-contiguous.
-8. Be VERY CAREFUL about SIP amount changes mid-scheme. For example, if a fund was ₹4,999.75 per month and later became ₹2,499.88, output TWO sip_blocks, not one block with an average amount.
-9. If the statement shows a skipped, rejected, cancelled, duplicate, extra or otherwise irregular SIP, do not hide that inside a normal block. Break the block around it and put the irregular transaction in history.transactions.
-10. If there are two SIP purchases in the same month, do not represent them as one monthly block. Use exact history.transactions for the exceptional month(s).
-11. sip_day is the SCHEDULED SIP day, not necessarily the actual transaction date. Infer it from the recurring pattern in the statement. If a transaction is on the next working day because the scheduled day was a holiday, keep sip_day as the scheduled day and use the actual recurring transaction start/end dates for validation.
-12. start_date and end_date in a sip_block are the FIRST and LAST ACTUAL TRANSACTION DATES shown in the statement for that block. count is the number of SIP transactions in that block.
-13. The add-on will reconstruct each SIP's actual NAV/allotment date by finding the first available NAV on or after the scheduled SIP date. Therefore, do not fabricate per-transaction NAVs for compressed SIP blocks.
-14. For a SIP block, amount is the principal invested in each transaction, excluding stamp duty/charges. charges is the per-transaction charge if it is constant throughout that block. If the charge changes, split the block.
-15. For irregular purchases/lumpsums, redemptions, switch-ins, switch-outs, fees, rejected/cancelled items and other non-recurring financial rows, use exact history.transactions rows.
-16. For purchases/SIPs, exact transaction amount should be principal; charges go in charges; cashflow is the actual investor cash outflow and is normally -(amount + charges).
-17. For redemptions/sells, use positive amount, negative units, and positive cashflow equal to proceeds net of charges/TDS only when explicitly available.
-18. Switch-in and switch-out are non-cash portfolio movements: cashflow 0; switch-in positive units; switch-out negative units.
-19. Rejected/cancelled transactions should not double-count an investment. Use an exact adjustment/reversal only when needed to reproduce the statement's unit balance.
-20. Ignore purely administrative rows such as address updates, nominee updates, KYC updates and similar non-financial events.
-21. Put the current SIP configuration in the fund's sip object using the latest active SIP amount and scheduled day. If the SIP is no longer active, set enabled to false.
-22. Preserve folio numbers at both fund and transaction/block level.
-23. scheme_code is OPTIONAL input metadata. NEVER guess it. The add-on will verify/correct the code from ISIN and scheme name against AMFI. Prefer supplying the ISIN and exact scheme name; if you are not certain of the scheme_code, set it to an empty string. Put unresolved identification issues in unresolved.
-24. closing_balance.cost_value comes from Total Cost Value in the statement. Do not replace it with an arithmetic sum if the statement gives a closing value.
-25. closing_balance.units comes from Closing Unit Balance.
-26. Do not use today's NAV in place of the statement's valuation NAV.
-27. The add-on expands sip_blocks back into individual transactions before calculating XIRR.
-28. statement_generated_date is required in source and should be the actual date the consolidated statement was generated. The add-on only accepts statements generated within the last 10 days.
-29. The add-on may ask the user to reconcile a SIP that falls after statement_to and before the latest available NAV. Preserve the SIP schedule day and current SIP amount so that the add-on can determine the applicable NAV and ask Executed/Skipped when necessary.
-30. If the statement's final coverage date is itself the latest NAV date for a scheduled SIP, the add-on may automatically reconcile that current SIP during import; do not fabricate an extra historical transaction for earlier missing dates.
-31. If the statement is consolidated using an email address and the cover page shows that email, include it in investors[].emails. If multiple statement emails are being merged for the same person, list all of them in that one investor's emails array when the source provides them.
+6. COMPLETED SIPs MUST REMAIN COMPACT IN SIP_BLOCKS. Keep completed recurring SIP history compact by grouping allotments into history.sip_blocks. Do NOT emit one full JSON transaction object per ordinary monthly SIP. Instead, each sip_block contains shared block metadata and an `allotments` array of compact rows.
+7. Every sip_block MUST contain `allotments`. Each allotment row MUST be an array in this exact order: [actual_allotment_date, actual_allotted_units, actual_transaction_NAV]. Example: ["2021-03-10", 30.484, 164.0096]. Each row represents exactly ONE completed SIP allotment shown in the statement. Never omit a row because it is part of a regular monthly series.
+8. `amount` and `charges` in a sip_block apply to EACH allotment row in that block. `amount` is the per-installment principal excluding charges/stamp duty; `charges` is the per-installment charge. Split blocks whenever amount, charges, folio, SIP schedule day or any other shared block property changes. If a single SIP is exceptional or differs from the surrounding series, represent it as a one-row sip_block rather than losing or averaging it.
+9. `count` MUST equal the number of rows in `allotments`. `start_date` and `end_date` MUST be the first and last ACTUAL allotment dates in the block, not scheduled dates. Sort allotment rows by actual date.
+10. `sip_day` is only the inferred SCHEDULED SIP day (1-31) for describing the recurring instruction. It is metadata only. It MUST NOT be used to generate or alter any completed allotment date, NAV or unit value. If the scheduled day cannot be reliably determined, use null.
+11. For every allotment row, copy the actual transaction/allotment date, allotted units and NAV printed in the statement. Never calculate units as amount divided by NAV when the statement provides units. Never look up another NAV to replace the statement NAV. Never reconstruct or approximate completed SIP transactions from sip.day, a SIP schedule, a current SIP configuration, or an external NAV history.
+12. The importer calculates each row's cashflow as -(amount + charges). If the statement indicates a different cash debit or a material charge that cannot be represented by the block-level amount/charges, do not force it into that block. Use a one-row block with the correct amount/charges if possible; otherwise describe the transaction in unresolved rather than guessing.
+13. If there are two or more SIP purchases in the same month, include every one as a separate row in `allotments`. Do not combine their units, amount, NAV or dates. A block may contain multiple rows from the same month when their shared metadata is identical.
+14. If a SIP amount changes, charges change materially, schedule day changes, folio changes, or the series otherwise becomes non-contiguous, split it into separate sip_blocks. Do not average amounts, charges, NAVs or units.
+15. A skipped, rejected, cancelled, failed or absent SIP is NOT an allotment. Do not create a row for it. A missing month is not an investment. If the statement explicitly records a rejected/cancelled/reversal item with a financial/unit effect, represent that item under history.transactions using the appropriate supported type and signs; otherwise describe it in unresolved.
+16. `history.transactions` is for non-recurring financial transactions such as lumpsum purchases, redemptions, switches, fees and supported adjustments. Do not duplicate SIP allotment rows there. Every actual financial transaction line must be represented exactly once, either as a SIP allotment row or as a history.transactions object.
+17. For irregular purchases/lumpsums, use exact history.transactions rows with type `lumpsum` or `buy`, actual statement date, amount, units, NAV, charges, cashflow and folio.
+18. For redemptions/sells, use positive amount, negative units, and positive cashflow equal to proceeds net of charges/TDS only when explicitly available. Preserve the actual NAV and date when shown.
+19. Switch-in and switch-out are non-cash portfolio movements: cashflow 0; switch-in positive units; switch-out negative units. Preserve each actual switch transaction separately.
+20. Every adjustment/reversal must include an explicit signed cashflow. Use 0 only when the statement clearly shows a non-cash bookkeeping/unit correction. Use a negative cashflow for an investor contribution or fee, and a positive cashflow for a refund/proceeds. Never omit this field or guess zero; if the cashflow cannot be established, put the row in unresolved instead of importing it.
+21. Use only these transaction types in history.transactions: lumpsum, buy, sell, switch_in, switch_out, adjustment, fee. Never invent an unknown type; describe uncertain statement rows in unresolved.
+22. Ignore purely administrative rows such as address updates, nominee updates, KYC updates and similar non-financial events.
+23. Do not invent missing transaction rows or use a closing-balance difference as a substitute for transaction history. If some statement rows are unreadable, cropped, ambiguous or cannot be transcribed reliably, list the fund/folio/date range and the specific missing information in unresolved. Do not silently omit the uncertainty.
+24. `scheme_code` is OPTIONAL input metadata. NEVER guess it. The add-on will verify/correct the code from ISIN and scheme name against AMFI. Prefer supplying the ISIN and exact scheme name; if you are not certain of the scheme_code, set it to an empty string. Put unresolved identification issues in unresolved.
+25. `closing_balance.cost_value` comes from Total Cost Value in the statement. Do not replace it with an arithmetic sum if the statement gives a closing value.
+26. `closing_balance.units` comes from Closing Unit Balance. Do not change it to force the transaction ledger to reconcile.
+27. Do not use today's NAV in place of the statement's valuation NAV.
+28. `statement_generated_date` is required in source and should be the actual date the consolidated statement was generated/downloaded. Use statement_to only if the statement does not separately show a reliable generation date.
+29. If the statement is consolidated using an email address and the cover page shows that email, include it in investors[].emails. If multiple statement emails are being merged for the same person, list all of them in that one investor's emails array when the source provides them.
+30. The current SIP configuration belongs in the fund's `sip` object using the latest active SIP amount and scheduled day. If the SIP is no longer active, set enabled to false while preserving the last known amount/day when available. The SIP configuration is not a substitute for historical allotment rows.
+31. The add-on may ask the user to reconcile a SIP that falls after statement_to and before the latest available NAV. Do not fabricate a completed historical allotment for that period. Preserve the current SIP configuration so the add-on can handle the pending cycle separately.
+32. Never output a schedule-only sip_block without an `allotments` array. A legacy block containing only amount/count/start_date/end_date/sip_day is not sufficient for new imports because it forces the add-on to reconstruct completed transactions.
 
 COMPACT JSON FORMAT:
 {
@@ -6924,8 +7278,19 @@ COMPACT JSON FORMAT:
       "closing_balance": {"valuation_date":"2026-08-12","units":1000.123,"cost_value":125000,"nav":125.0,"market_value":130000},
       "history": {
         "sip_blocks": [
-          {"amount":4999.75,"charges":0.25,"count":34,"start_date":"2021-03-10","end_date":"2023-12-11","sip_day":10,"folio":"folio1"},
-          {"amount":2499.88,"charges":0.12,"count":30,"start_date":"2024-01-10","end_date":"2026-06-10","sip_day":10,"folio":"folio1"}
+          {
+            "amount":4999.75,
+            "charges":0.25,
+            "count":2,
+            "start_date":"2021-03-10",
+            "end_date":"2021-03-25",
+            "sip_day":10,
+            "folio":"folio1",
+            "allotments":[
+              ["2021-03-10",30.484,164.0096],
+              ["2021-03-25",29.463,169.6938]
+            ]
+          }
         ],
         "transactions": [
           {"date":"2026-02-05","type":"lumpsum","amount":50000,"units":350.123,"nav":142.80,"charges":0,"cashflow":-50000,"folio":"folio1","note":"Lumpsum purchase"}
@@ -6935,19 +7300,21 @@ COMPACT JSON FORMAT:
   ]
 }
 
-Before returning, verify:
-- JSON is valid.
-- No scheme is duplicated.
-- Every continuous SIP amount period is represented by its own block.
-- SIP amount changes are split into separate blocks.
-- SIP day changes are split into separate blocks.
-- Charge/stamp-duty changes that materially affect cashflow are split into separate blocks.
-- Skipped/rejected/cancelled/duplicate monthly transactions are represented by block boundaries and/or exact transactions.
-- count matches the number of SIP transactions in the block.
-- start_date and end_date are the actual first/last transaction dates in the statement for that block.
-- If scheme_code is provided, it is only a hint; the importer will verify/correct it using AMFI + ISIN/name.
-- ISIN and scheme_name must identify the intended Direct/Growth variant exactly.
-- closing units/cost value match the statement.
+BEFORE RETURNING, VERIFY:
+- JSON is valid and contains no prose inside the JSON code block.
+- No scheme is duplicated for the same investor.
+- Every completed SIP allotment is present exactly once as one compact row in a sip_block.allotments array.
+- Every sip_block has an allotments array; count equals the number of rows; start_date/end_date equal the first/last actual allotment dates.
+- SIP dates are actual statement allotment dates, not scheduled dates or dates inferred from a calendar.
+- SIP units and NAVs are copied from the statement, not calculated, looked up or reconstructed.
+- Same-month multiple SIPs are all present as separate rows, including multiple allotments on the same date when shown separately.
+- Blocks are split when amount, charges, folio, schedule day or another shared block property changes.
+- No transaction row is created for a missing/scheduled-only SIP month.
+- No SIP allotment is duplicated in history.transactions.
+- Redemptions, switches, fees and adjustments are preserved with correct signs and explicit cashflows.
+- Fund/folio mapping is correct.
+- Closing units, Total Cost Value, valuation date, NAV and market value match the statement.
+- Any unreadable, ambiguous, missing or unverified data is explicitly listed in unresolved rather than guessed or silently omitted.
 """
 
 TRACKER = Tracker()
@@ -6985,6 +7352,7 @@ class Handler(BaseHTTPRequestHandler):
                 return json_response(self, {
                     'refresh_interval_seconds': TRACKER.db.get_refresh_interval(),
                     'nifty_poll_interval_seconds': TRACKER.db.get_nifty_poll_interval(),
+                    'nav_source': nav_sources.get_settings(TRACKER.db),
                     'last_nav_refresh': TRACKER.db.last_refresh_time(),
                     'nav_date': (build_portfolio(TRACKER.db, None).get('nav_date')),
                 })
@@ -7054,6 +7422,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not job:
                     return json_response(self, {'error': 'Lumpsum add job not found'}, 404)
                 return json_response(self, job)
+            if path.startswith('/api/portfolio/monthly/status/'):
+                job_id = path.rsplit('/', 1)[-1]
+                with PORTFOLIO_MONTHLY_JOBS_LOCK:
+                    job = dict(PORTFOLIO_MONTHLY_JOBS.get(job_id) or {})
+                if not job:
+                    return json_response(self, {'error': 'Monthly portfolio job not found'}, 404)
+                return json_response(self, job)
             if path.startswith('/api/graphs/status/'):
                 job_id = path.rsplit('/', 1)[-1]
                 with GRAPH_JOBS_LOCK:
@@ -7080,6 +7455,15 @@ class Handler(BaseHTTPRequestHandler):
                 # Refresh immediately so newly added profiles are reflected consistently.
                 TRACKER.refresh_all_if_stale()
                 return json_response(self, {'id': pid, 'profile': TRACKER.db.profile_dict(TRACKER.db.get_profile(pid))}, 201)
+            if path == '/api/portfolio/monthly/start':
+                data = read_json(self)
+                if not isinstance(data, dict):
+                    raise ValueError('Monthly portfolio request must be an object')
+                period = str(data.get('period') or '1y').lower()
+                if period not in {'1m', '30d', '3m', '6m', '1y', '3y', '5y', 'inception', 'all'}:
+                    raise ValueError('Unsupported monthly portfolio period')
+                job = _start_portfolio_monthly_job(data)
+                return json_response(self, {'job_id': job['id'], 'status': job['status']}, 202)
             if path == '/api/graphs/start':
                 data = read_json(self)
                 if not isinstance(data, dict): raise ValueError('Graph request must be an object')
@@ -7240,6 +7624,13 @@ class Handler(BaseHTTPRequestHandler):
                 # Refresh immediately so the new fund has NAVs before the table reloads.
                 TRACKER.refresh_all_if_stale()
                 return json_response(self, {'id': fid}, 201)
+            if path == '/api/nav-sources/check':
+                read_json(self)  # Consume the request body before reusing the HTTP connection.
+                config = TRACKER._get_nav_source_config(force=True)
+                return json_response(self, {
+                    'ok': True, 'revision': config.get('revision', 0),
+                    'nav_source': nav_sources.get_settings(TRACKER.db),
+                })
             if path == '/api/settings':
                 data = read_json(self)
                 mins = int(data.get('refresh_interval_minutes'))
@@ -7251,10 +7642,14 @@ class Handler(BaseHTTPRequestHandler):
                     if nifty_mins not in (0, 1, 5, 10, 15, 30, 60):
                         raise ValueError('NIFTY update interval must be Off, 1, 5, 10, 15, 30 or 60 minutes')
                     TRACKER.db.set_setting('nifty_poll_interval_seconds', nifty_mins * 60)
+                nav_sources.update_settings(TRACKER.db, data)
+                if str(data.get('nav_source_mode', TRACKER.db.get_setting('nav_source_mode', 'remote'))).lower() == 'remote':
+                    TRACKER._get_nav_source_config(force=True)
                 TRACKER.db.set_setting('refresh_interval_seconds', mins * 60)
                 return json_response(self, {
                     'refresh_interval_seconds': mins * 60,
                     'nifty_poll_interval_seconds': TRACKER.db.get_nifty_poll_interval(),
+                    'nav_source': nav_sources.get_settings(TRACKER.db),
                     'last_nav_refresh': TRACKER.db.last_refresh_time(),
                 })
             if path == '/api/refresh':
@@ -7404,7 +7799,11 @@ class Handler(BaseHTTPRequestHandler):
                 txid = int(data.get('transaction_id'))
                 removed = TRACKER.db.delete_transaction(fid, txid)
                 TRACKER.update_ha_states(build_portfolio(TRACKER.db))
-                return json_response(self, {'ok': True, 'transaction': removed})
+                return json_response(self, {
+                    'ok': True,
+                    'transaction': removed,
+                    'balance_preserved': bool(removed.get('balance_preserved')),
+                })
             if path.startswith('/api/funds/'):
                 fid = int(path.split('/')[3])
                 if not TRACKER.db.get_fund(fid):

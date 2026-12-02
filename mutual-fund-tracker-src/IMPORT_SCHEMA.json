@@ -10,7 +10,9 @@
     {
       "ref": "investor_1",
       "name": "<investor name>",
-      "emails": ["<email>"],
+      "emails": [
+        "<email>"
+      ],
       "phone": "<phone/mobile>",
       "pan": "<PAN>",
       "address": {
@@ -30,18 +32,60 @@
       "scheme_code": "<optional verified code; leave blank if uncertain>",
       "scheme_name": "<canonical fund name>",
       "isin": "<ISIN>",
-      "folios": ["<folio>"],
-      "sip": {"enabled": true, "amount": 2500, "day": 20},
-      "closing_balance": {"valuation_date":"YYYY-MM-DD","units":0,"cost_value":0,"nav":0,"market_value":0},
+      "folios": [
+        "<folio>"
+      ],
+      "sip": {
+        "enabled": true,
+        "amount": 2500,
+        "day": 20
+      },
+      "closing_balance": {
+        "valuation_date": "YYYY-MM-DD",
+        "units": 0,
+        "cost_value": 0,
+        "nav": 0,
+        "market_value": 0
+      },
       "history": {
         "sip_blocks": [
-          {"amount":2500,"charges":0,"count":12,"start_date":"YYYY-MM-DD","end_date":"YYYY-MM-DD","sip_day":20,"folio":"<folio>"}
+          {
+            "amount": 4999.75,
+            "charges": 0.25,
+            "count": 2,
+            "start_date": "2021-03-10",
+            "end_date": "2021-03-25",
+            "sip_day": 10,
+            "folio": "<folio>",
+            "allotments": [
+              [
+                "2021-03-10",
+                30.484,
+                164.0096
+              ],
+              [
+                "2021-03-25",
+                29.463,
+                169.6938
+              ]
+            ]
+          }
         ],
         "transactions": [
-          {"date":"YYYY-MM-DD","type":"lumpsum","amount":0,"units":0,"nav":0,"charges":0,"cashflow":0,"folio":"<folio>","note":""}
+          {
+            "date": "YYYY-MM-DD",
+            "type": "lumpsum",
+            "amount": 0,
+            "units": 0,
+            "nav": 0,
+            "charges": 0,
+            "cashflow": 0,
+            "folio": "<folio>",
+            "note": "Non-recurring purchase or other financial transaction"
+          }
         ]
       }
     }
   ],
-  "description": "Reference structure for Mutual Fund Tracker compact v2 imports. The downloadable template intentionally contains an empty funds array so it cannot be mistaken for real investment data."
+  "description": "Reference structure for Mutual Fund Tracker v2 imports. Historical SIPs remain compact in sip_blocks; each block contains exact allotment rows [actual_date, units, NAV]. The importer never reconstructs new-format completed SIP allotments."
 }

@@ -6,8 +6,8 @@
 <title>Mutual Fund Tracker</title>
 <link rel="icon" type="image/png" href="./icon.png?v=0.1.187" />
 <link rel="apple-touch-icon" href="./icon.png?v=0.1.187" />
-<link rel="manifest" href="./manifest.json?v=0.1.187" />
-<link rel="stylesheet" href="./style.css?v=1.0.2" />
+<link rel="manifest" href="./manifest.json?v=1.0.3-fix2" />
+<link rel="stylesheet" href="./style.css?v=1.0.3-fix2" />
 <script>try{if(localStorage.getItem('mft_theme')==='dark')document.documentElement.dataset.theme='dark';}catch(e){}</script>
 </head>
 <body>
@@ -137,9 +137,31 @@
   </section>
 
   <section id="portfolioGraphsPanel" class="portfolio-graphs-panel hidden">
+    <section class="monthly-graph-panel" aria-labelledby="monthlyGraphTitle">
+      <div class="monthly-graph-toolbar">
+        <div>
+          <strong id="monthlyGraphTitle">Monthly portfolio performance</strong>
+          <span id="monthlyGraphStatus" class="muted">All holdings · cashflow-adjusted monthly profit and return</span>
+        </div>
+        <div class="monthly-graph-actions">
+          <div class="graph-periods" id="monthlyGraphPeriodPicker" aria-label="Monthly chart period">
+            <button type="button" data-period="3m">3 Months</button>
+            <button type="button" data-period="6m">6 Months</button>
+            <button type="button" data-period="1y" class="is-active">1 Year</button>
+            <button type="button" data-period="3y">3 Years</button>
+            <button type="button" data-period="5y">5 Years</button>
+            <button type="button" data-period="inception">Inception</button>
+          </div>
+          <button id="buildMonthlyGraphBtn" class="blue-action-btn" type="button">Build Monthly Chart</button>
+        </div>
+      </div>
+      <div id="monthlyGraphLoading" class="graph-loading hidden"><div class="graph-spinner"></div><div><strong>Preparing monthly chart…</strong><span id="monthlyGraphLoadingText">Fetching historical NAV data.</span></div></div>
+      <div id="monthlyGraphWarnings" class="graph-warnings hidden"></div>
+      <div id="portfolioMonthlyPerformance" class="portfolio-monthly-performance"><div class="graph-empty">Select a period and build the monthly portfolio chart.</div></div>
+    </section>
     <div class="graphs-toolbar">
-      <div><strong>Historical performance</strong><span id="graphFundCount" class="muted">0 funds</span></div>
-      <div class="hint" id="graphStatus">Select funds, parameters and a time period.</div>
+      <div><strong>Historical line graphs</strong><span id="graphFundCount" class="muted">0 funds</span></div>
+      <div class="hint" id="graphStatus">Select funds and parameters for individual historical line charts.</div>
     </div>
     <div class="graph-controls">
       <div class="graph-control-group graph-funds-group"><label>Funds</label><div id="graphFundPicker" class="multi-picker" role="group" aria-label="Graph funds"></div></div>
@@ -152,7 +174,7 @@
       <div class="graph-control-group"><label>Time period</label><div class="graph-periods" id="graphPeriodPicker">
         <button type="button" data-period="1m">1 Month</button><button type="button" data-period="30d">30 Days</button><button type="button" data-period="3m">3 Months</button><button type="button" data-period="6m">6 Months</button><button type="button" data-period="1y" class="is-active">1 Year</button><button type="button" data-period="inception">Inception</button>
       </div></div>
-      <div class="graph-actions"><button id="buildGraphsBtn" class="blue-action-btn" type="button">Build Graph</button><button id="selectAllGraphFundsBtn" class="blue-action-btn secondary" type="button">All Funds</button><button id="clearGraphFundsBtn" class="blue-action-btn secondary" type="button">Clear</button></div>
+      <div class="graph-actions"><button id="buildGraphsBtn" class="blue-action-btn" type="button">Build Graph</button><button id="selectAllGraphFundsBtn" class="blue-action-btn secondary" type="button">All Funds</button><button id="clearGraphFundsBtn" class="blue-action-btn secondary" type="button">Clear line selection</button></div>
     </div>
     <div class="graph-note">Historical graphs reconstruct units and invested value from the transaction history and daily NAV history. Missing historical NAV data is fetched once and cached locally.</div>
     <div id="graphLoading" class="graph-loading hidden"><div class="graph-spinner"></div><div><strong>Preparing graph…</strong><span id="graphLoadingText">Fetching historical data.</span></div></div>
@@ -174,6 +196,6 @@
   </div>
 </div>
 
-<script src="./app.js?v=1.0.2"></script>
+<script src="./app.js?v=1.0.3-fix3"></script>
 </body>
 </html>

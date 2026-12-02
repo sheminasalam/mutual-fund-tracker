@@ -749,7 +749,7 @@ class BatchLatestNavTests(TrackerTestBase):
         self.tracker._compute_nav_reference = lambda code, rec: {
             'scheme_code': code, 'latest_nav_date': '2026-08-19', 'latest_nav': 101.0,
             'previous_nav_date': '2026-08-18', 'previous_nav': 100.0,
-            'month_nav_date': '2026-08-03', 'month_nav': 98.0,
+            'month_nav_date': '2026-07-31', 'month_nav': 98.0,
             'year_nav_date': '2026-01-01', 'year_nav': 90.0, 'updated_at': app.iso_now()
         }
         self.tracker.maybe_execute_sip = lambda *args, **kwargs: False
@@ -760,7 +760,7 @@ class BatchLatestNavTests(TrackerTestBase):
         self.assertEqual(100.0, updated['previous_nav'])
         self.assertEqual('2026-08-18', updated['previous_nav_date'])
         self.assertEqual(98.0, updated['month_nav'])
-        self.assertEqual('2026-08-03', updated['month_nav_date'])
+        self.assertEqual('2026-07-31', updated['month_nav_date'])
         self.assertEqual(90.0, updated['year_nav'])
         self.assertEqual('2026-01-01', updated['year_nav_date'])
 
@@ -821,7 +821,7 @@ class AmfiReferenceNavTests(TrackerTestBase):
         self.tracker._holiday_status = lambda d: {'nse_open': d.weekday() < 5}
         history = {
             date(2026, 8, 19): {'100001': (date(2026, 8, 19), 119.0)},
-            date(2026, 8, 3): {'100001': (date(2026, 8, 3), 110.0)},
+            date(2026, 7, 31): {'100001': (date(2026, 7, 31), 110.0)},
             date(2026, 1, 1): {'100001': (date(2026, 1, 1), 90.0)},
         }
         self.tracker._amfi_history_snapshot_for_date = lambda d: history[d]
@@ -832,8 +832,8 @@ class AmfiReferenceNavTests(TrackerTestBase):
         self.assertEqual(120.0, ref['latest_nav'])
         self.assertEqual('2026-08-19', ref['previous_nav_date'])
         self.assertEqual(119.0, ref['previous_nav'])
-        # 1-Aug-2026 is Saturday, so the first NSE-open month date is 3-Aug.
-        self.assertEqual('2026-08-03', ref['month_nav_date'])
+        # MTD is anchored to the last NSE-open date before 1-Aug: 31-Jul.
+        self.assertEqual('2026-07-31', ref['month_nav_date'])
         self.assertEqual(110.0, ref['month_nav'])
         self.assertEqual('2026-01-01', ref['year_nav_date'])
         self.assertEqual(90.0, ref['year_nav'])
@@ -852,7 +852,7 @@ class AmfiReferenceNavTests(TrackerTestBase):
         self.tracker._compute_nav_reference = lambda code, rec: (calls.append(code) or {
             'scheme_code': code, 'latest_nav_date': '2026-08-20', 'latest_nav': 100.0,
             'previous_nav_date': '2026-08-19', 'previous_nav': 99.0,
-            'month_nav_date': '2026-08-03', 'month_nav': 98.0,
+            'month_nav_date': '2026-07-31', 'month_nav': 98.0,
             'year_nav_date': '2026-01-01', 'year_nav': 90.0, 'updated_at': app.iso_now()
         })
         latest = {'100002': (date(2026, 8, 20), 100.0)}
@@ -886,6 +886,600 @@ class AmfiReferenceNavTests(TrackerTestBase):
         updated = self.db.get_fund(fid)
         self.assertEqual('2026-08-19', updated['previous_nav_date'])
         self.assertEqual(119.0, updated['previous_nav'])
+
+
+class AmfiHistoricalDownloadProtectionTests(TrackerTestBase):
+    @staticmethod
+    def _valid_report():
+        return (
+            'Scheme Code;NAV Name;Plan;Option;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;Net Asset Value;Date\n'
+            '100001;Fund One;Direct Plan;Growth;;;100.0;01-Dec-2026\n'
+            '100002;Fund Two;Direct Plan;Growth;;;200.0;01-Dec-2026\n'
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.db.set_setting('nav_source_mode', 'manual')
+        self.db.set_setting(
+            'nav_manual_historical_primary',
+            'https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx?frmdt={date}',
+        )
+
+    def test_html_no_data_is_never_cached_and_cooldown_blocks_repeated_request(self):
+        calls = []
+        def fake_request(url, **kwargs):
+            calls.append(url)
+            return b'<html><span>No data found on the basis of selected parameters for this report</span></html>'
+
+        cache_path = Path(self.tmp.name) / 'amfi_nav_history_v2' / '2026-12-01.txt'
+        with patch.object(app, 'DATA_DIR', Path(self.tmp.name)), patch.object(app, 'request_bytes', side_effect=fake_request):
+            with self.assertRaisesRegex(RuntimeError, 'fetch failed'):
+                self.tracker._amfi_history_snapshot_for_date(date(2026, 12, 1), required_scheme_code='100001')
+            self.assertFalse(cache_path.exists())
+            with self.assertRaisesRegex(RuntimeError, 'rate-limited'):
+                self.tracker._amfi_history_snapshot_for_date(date(2026, 12, 1), required_scheme_code='100001')
+        self.assertEqual(1, len(calls))
+
+    def test_valid_disk_cache_is_revalidated_after_persistent_interval_expires(self):
+        cache_path = Path(self.tmp.name) / 'amfi_nav_history_v2' / '2026-12-01.txt'
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(self._valid_report(), encoding='utf-8')
+        self.db.set_setting('amfi_history_attempts', json.dumps({
+            '2026-12-01': time.time() - app.nav_sources.HISTORY_REQUEST_MIN_INTERVAL_SECONDS - 5
+        }))
+        updated = self._valid_report().replace(';100.0;01-Dec-2026', ';101.0;01-Dec-2026')
+        calls = []
+        def fake_request(url, **kwargs):
+            calls.append(url)
+            return updated.encode('utf-8')
+
+        with patch.object(app, 'DATA_DIR', Path(self.tmp.name)), patch.object(app, 'request_bytes', side_effect=fake_request):
+            snapshot = self.tracker._amfi_history_snapshot_for_date(date(2026, 12, 1), required_scheme_code='100001')
+        self.assertEqual(1, len(calls))
+        self.assertEqual((date(2026, 12, 1), 101.0), snapshot['100001'])
+
+    def test_valid_disk_cache_is_reused_during_persistent_interval(self):
+        cache_path = Path(self.tmp.name) / 'amfi_nav_history_v2' / '2026-12-01.txt'
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(self._valid_report(), encoding='utf-8')
+        self.db.set_setting('amfi_history_attempts', json.dumps({
+            '2026-12-01': time.time() - 30 * 60
+        }))
+        with patch.object(app, 'DATA_DIR', Path(self.tmp.name)), patch.object(
+            app, 'request_bytes', side_effect=AssertionError('AMFI must not be called during cooldown')
+        ):
+            snapshot = self.tracker._amfi_history_snapshot_for_date(date(2026, 12, 1), required_scheme_code='100001')
+        self.assertEqual((date(2026, 12, 1), 100.0), snapshot['100001'])
+
+    def test_invalid_existing_html_cache_is_removed_before_valid_download(self):
+        cache_path = Path(self.tmp.name) / 'amfi_nav_history_v2' / '2026-12-01.txt'
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text('<html>No data found</html>', encoding='utf-8')
+        valid = self._valid_report().encode('utf-8')
+        calls = []
+        def fake_request(url, **kwargs):
+            calls.append(url)
+            return valid
+
+        with patch.object(app, 'DATA_DIR', Path(self.tmp.name)), patch.object(app, 'request_bytes', side_effect=fake_request):
+            snapshot = self.tracker._amfi_history_snapshot_for_date(date(2026, 12, 1), required_scheme_code='100001')
+        self.assertEqual(2, len(snapshot))
+        self.assertEqual((date(2026, 12, 1), 100.0), snapshot['100001'])
+        self.assertIn('Scheme Code', cache_path.read_text(encoding='utf-8'))
+        self.assertNotIn('<html>', cache_path.read_text(encoding='utf-8').lower())
+        self.assertEqual(1, len(calls))
+
+    def test_invalid_primary_uses_backup_and_full_report_is_shared_by_scheme(self):
+        self.db.set_setting(
+            'nav_manual_historical_backup',
+            'https://portal.amfiindia.com/DownloadNAVHistoryReport_Backup.aspx?frmdt={date}',
+        )
+        calls = []
+        valid = self._valid_report().encode('utf-8')
+        def fake_request(url, **kwargs):
+            calls.append(url)
+            if 'Backup' not in url:
+                return b'<html>No data found</html>'
+            return valid
+
+        with patch.object(app, 'DATA_DIR', Path(self.tmp.name)), patch.object(app, 'request_bytes', side_effect=fake_request):
+            first = self.tracker._amfi_history_snapshot_for_date(date(2026, 12, 1), required_scheme_code='100001')
+            second = self.tracker._amfi_history_snapshot_for_date(date(2026, 12, 1), required_scheme_code='100002')
+        self.assertEqual(2, len(calls))
+        self.assertIn('frmdt=01-Dec-2026', calls[0])
+        self.assertIn('frmdt=01-Dec-2026', calls[1])
+        self.assertIn('100001', first)
+        self.assertIn('100002', second)
+
+
+class GraphSelectionIndependenceTests(TrackerTestBase):
+    def test_line_graph_build_does_not_trigger_monthly_portfolio_job(self):
+        monthly_calls = []
+        self.tracker.generate_portfolio_monthly_dataset = lambda profile_id, period: monthly_calls.append((profile_id, period))
+
+        result = self.tracker.generate_graph_dataset(1, [], [], '1m')
+
+        self.assertEqual([], result['series'])
+        self.assertEqual([], result['parameters'])
+        self.assertEqual(0, result['holding_count'])
+        self.assertNotIn('portfolio_monthly', result)
+        self.assertEqual([], monthly_calls)
+
+    def test_monthly_portfolio_dataset_has_its_own_entry_point(self):
+        expected = {'period': '1m', 'holding_count': 2, 'months': [{'month_key': '2026-01'}], 'warnings': []}
+        calls = []
+        self.tracker.generate_portfolio_monthly_dataset = lambda profile_id, period: calls.append((profile_id, period)) or expected
+
+        result = self.tracker.generate_portfolio_monthly_dataset(1, '1m')
+
+        self.assertEqual(expected, result)
+        self.assertEqual([(1, '1m')], calls)
+
+class MonthToDateReferenceRegressionTests(TrackerTestBase):
+    def test_first_available_december_nav_uses_november_close_for_day_and_mtd(self):
+        self.tracker._holiday_status = lambda d: {'nse_open': d.weekday() < 5}
+        values = {
+            date(2026, 11, 30): 100.0,
+            date(2026, 1, 1): 90.0,
+        }
+        self.tracker._amfi_history_snapshot_for_date = lambda d, required_scheme_code=None: {
+            '100001': (d, values[d])
+        }
+        record = self.tracker._compute_nav_reference(
+            '100001', (date(2026, 12, 1), 101.0)
+        )
+        self.assertEqual('2026-11-30', record['previous_nav_date'])
+        self.assertEqual('2026-11-30', record['month_nav_date'])
+        self.assertEqual(100.0, record['previous_nav'])
+        self.assertEqual(100.0, record['month_nav'])
+
+    def test_portfolio_day_and_mtd_values_match_on_first_trading_day(self):
+        fid = self.add_fund(code='100001', name='First Day Fund', sip_day=None, sip_amount=0, enabled=False)
+        self.tracker._holiday_status = lambda d: {'nse_open': d.weekday() < 5}
+        values = {
+            date(2026, 11, 30): 100.0,
+            date(2026, 1, 1): 90.0,
+        }
+        self.tracker._amfi_history_snapshot_for_date = lambda d, required_scheme_code=None: {
+            '100001': (d, values[d])
+        }
+        latest = {'100001': (date(2026, 12, 1), 101.0)}
+        self.tracker.update_nav_reference_table(latest, scheme_codes=['100001'])
+        self.tracker.maybe_execute_sip = lambda *args, **kwargs: False
+        self.assertTrue(self.tracker.refresh_fund_from_latest_snapshot(self.db.get_fund(fid), latest['100001']))
+
+        row = app.build_portfolio(self.db, 1)['rows'][0]
+        self.assertEqual(row['day_change'], row['month_change'])
+        self.assertEqual(row['day_pct'], row['month_pct'])
+        self.assertEqual(100.0, float(row['previous_nav']))
+
+    def test_month_percentage_is_safe_when_latest_nav_is_missing(self):
+        fid = self.add_fund(code='100001', name='Missing Latest NAV Fund', sip_day=None, sip_amount=0, enabled=False)
+        self.db.update_nav(fid, {
+            'last_nav': None, 'last_nav_date': None,
+            'previous_nav': 99.0, 'previous_nav_date': '2026-12-01',
+            'month_nav': 98.0, 'month_nav_date': '2026-11-30',
+            'year_nav': 90.0, 'year_nav_date': '2026-01-01',
+            'last_refresh': app.iso_now(), 'last_error': None,
+        })
+        row = app.build_portfolio(self.db, 1)['rows'][0]
+        self.assertIsNone(row['month_change'])
+        self.assertIsNone(row['month_pct'])
+
+    def test_mtd_searches_back_when_scheme_has_no_nav_on_previous_nse_day(self):
+        self.tracker._holiday_status = lambda d: {'nse_open': d.weekday() < 5}
+        values = {
+            date(2026, 11, 27): 99.0,
+            date(2026, 1, 1): 90.0,
+        }
+        self.tracker._amfi_history_snapshot_for_date = lambda d, required_scheme_code=None: (
+            {'100001': (d, values[d])} if d in values else {}
+        )
+        record = self.tracker._compute_nav_reference(
+            '100001', (date(2026, 12, 1), 100.0)
+        )
+        self.assertEqual('2026-11-27', record['previous_nav_date'])
+        self.assertEqual('2026-11-27', record['month_nav_date'])
+        self.assertEqual(99.0, record['previous_nav'])
+        self.assertEqual(99.0, record['month_nav'])
+
+    def test_second_december_nav_uses_december_first_for_day_and_november_close_for_mtd(self):
+        self.tracker._holiday_status = lambda d: {'nse_open': d.weekday() < 5}
+        values = {
+            date(2026, 12, 1): 101.0,
+            date(2026, 11, 30): 100.0,
+            date(2026, 1, 1): 90.0,
+        }
+        self.tracker._amfi_history_snapshot_for_date = lambda d, required_scheme_code=None: {
+            '100001': (d, values[d])
+        }
+        record = self.tracker._compute_nav_reference(
+            '100001', (date(2026, 12, 2), 102.0)
+        )
+        self.assertEqual('2026-12-01', record['previous_nav_date'])
+        self.assertEqual('2026-11-30', record['month_nav_date'])
+        self.assertEqual(101.0, record['previous_nav'])
+        self.assertEqual(100.0, record['month_nav'])
+
+    def test_month_start_weekend_and_holiday_uses_last_prior_nse_open(self):
+        def holiday_status(d):
+            return {'nse_open': d.weekday() < 5 and d != date(2026, 7, 31)}
+        self.tracker._holiday_status = holiday_status
+        values = {
+            date(2026, 7, 30): 99.0,
+            date(2026, 1, 1): 90.0,
+        }
+        self.tracker._amfi_history_snapshot_for_date = lambda d, required_scheme_code=None: {
+            '100001': (d, values[d])
+        }
+        record = self.tracker._compute_nav_reference(
+            '100001', (date(2026, 8, 3), 100.0)
+        )
+        self.assertEqual('2026-07-30', record['month_nav_date'])
+
+    def test_legacy_same_month_reference_is_rebuilt(self):
+        self.add_fund(code='100001', name='Legacy MTD Fund', sip_day=None, sip_amount=0, enabled=False)
+        self.db.upsert_nav_reference({
+            'scheme_code': '100001', 'latest_nav_date': '2026-08-20', 'latest_nav': 100.0,
+            'previous_nav_date': '2026-08-19', 'previous_nav': 99.0,
+            'month_nav_date': '2026-08-03', 'month_nav': 98.0,
+            'year_nav_date': '2026-01-01', 'year_nav': 90.0,
+        })
+        calls = []
+        self.tracker._compute_nav_reference = lambda code, rec: (calls.append(code) or {
+            'scheme_code': code, 'latest_nav_date': '2026-08-20', 'latest_nav': 100.0,
+            'previous_nav_date': '2026-08-19', 'previous_nav': 99.0,
+            'month_nav_date': '2026-07-31', 'month_nav': 97.0,
+            'year_nav_date': '2026-01-01', 'year_nav': 90.0,
+            'updated_at': app.iso_now(),
+        })
+        self.tracker.update_nav_reference_table(
+            {'100001': (date(2026, 8, 20), 100.0)}, scheme_codes=['100001']
+        )
+        self.assertEqual(['100001'], calls)
+        self.assertEqual('2026-07-31', self.db.nav_reference('100001')['month_nav_date'])
+        self.assertEqual(97.0, self.db.nav_reference('100001')['month_nav'])
+
+    def test_new_fund_without_previous_month_baseline_does_not_block_latest_nav_refresh(self):
+        fid = self.add_fund(code='100001', name='New Fund', sip_day=None, sip_amount=0, enabled=False)
+        self.tracker._compute_nav_reference = lambda code, rec: {
+            'scheme_code': code, 'latest_nav_date': '2026-12-02', 'latest_nav': 10.5,
+            'previous_nav_date': '2026-12-01', 'previous_nav': 10.25,
+            'month_nav_date': None, 'month_nav': None,
+            'year_nav_date': '2026-12-01', 'year_nav': 10.25,
+            'updated_at': app.iso_now(),
+        }
+        updated = self.tracker.update_nav_reference_table(
+            {'100001': (date(2026, 12, 2), 10.5)}, scheme_codes=['100001']
+        )
+        self.assertEqual(1, len(updated))
+        stored = self.db.nav_reference('100001')
+        self.assertEqual('2026-12-01', stored['previous_nav_date'])
+        self.assertEqual(10.25, stored['previous_nav'])
+        self.assertIsNone(stored['month_nav_date'])
+        self.assertIsNone(stored['month_nav'])
+        self.assertEqual('2026-12-01', stored['year_nav_date'])
+        self.assertEqual(10.25, stored['year_nav'])
+
+        self.tracker.maybe_execute_sip = lambda *args, **kwargs: False
+        self.assertTrue(self.tracker.refresh_fund_from_latest_snapshot(
+            self.db.get_fund(fid), (date(2026, 12, 2), 10.5)
+        ))
+        refreshed = self.db.get_fund(fid)
+        self.assertEqual(10.5, refreshed['last_nav'])
+        self.assertEqual('2026-12-02', refreshed['last_nav_date'])
+
+    def test_portfolio_mtd_is_unavailable_when_nav_dates_are_not_aligned(self):
+        first = self.add_fund(code='100001', name='Current Month Fund', sip_day=None, sip_amount=0, enabled=False)
+        second = self.add_fund(code='100002', name='Lagging NAV Fund', sip_day=None, sip_amount=0, enabled=False)
+        self.db.update_nav(first, {
+            'last_nav': 110.0, 'last_nav_date': '2026-12-02',
+            'previous_nav': 109.0, 'previous_nav_date': '2026-12-01',
+            'month_nav': 105.0, 'month_nav_date': '2026-11-30',
+            'year_nav': 100.0, 'year_nav_date': '2026-01-01',
+            'last_refresh': app.iso_now(), 'last_error': None,
+        })
+        self.db.update_nav(second, {
+            'last_nav': 120.0, 'last_nav_date': '2026-11-30',
+            'previous_nav': 119.0, 'previous_nav_date': '2026-11-27',
+            'month_nav': 115.0, 'month_nav_date': '2026-10-30',
+            'year_nav': 100.0, 'year_nav_date': '2026-01-01',
+            'last_refresh': app.iso_now(), 'last_error': None,
+        })
+        portfolio = app.build_portfolio(self.db, 1)
+        self.assertIsNotNone(portfolio['rows'][0]['month_change'])
+        self.assertIsNotNone(portfolio['rows'][1]['month_change'])
+        self.assertEqual('2026-11-30', portfolio['rows'][0]['month_nav_date'])
+        self.assertEqual('2026-10-30', portfolio['rows'][1]['month_nav_date'])
+        self.assertIsNone(portfolio['total']['month_change'])
+
+    def test_portfolio_mtd_is_unavailable_if_any_holding_lacks_month_benchmark(self):
+        first = self.add_fund(code='100001', name='Fund with benchmark', sip_day=None, sip_amount=0, enabled=False)
+        second = self.add_fund(code='100002', name='New fund without benchmark', sip_day=None, sip_amount=0, enabled=False)
+        common = {
+            'last_nav': 110.0, 'last_nav_date': '2026-12-02',
+            'previous_nav': 109.0, 'previous_nav_date': '2026-12-01',
+            'year_nav': 100.0, 'year_nav_date': '2026-01-01',
+            'last_refresh': app.iso_now(), 'last_error': None,
+        }
+        self.db.update_nav(first, {**common, 'month_nav': 105.0, 'month_nav_date': '2026-11-30'})
+        self.db.update_nav(second, {**common, 'month_nav': None, 'month_nav_date': None})
+        portfolio = app.build_portfolio(self.db, 1)
+        self.assertIsNotNone(portfolio['rows'][0]['month_change'])
+        self.assertIsNone(portfolio['rows'][1]['month_change'])
+        self.assertIsNone(portfolio['total']['month_change'])
+
+
+class ImportedCashflowValidationTests(TrackerTestBase):
+    def _base_document(self, transaction):
+        self.tracker.resolve_scheme_identity = lambda raw_code, name, isin: (str(raw_code), name, [])
+        self.tracker.request_latest_nav_snapshot = lambda *args, **kwargs: {
+            '100001': (date(2026, 1, 31), 100.0)
+        }
+        self.tracker.update_nav_reference_table = lambda *args, **kwargs: None
+        self.tracker._nav_reference = lambda code: None
+        self.tracker._compute_nav_reference = lambda code, rec: {
+            'scheme_code': str(code), 'latest_nav_date': '2026-01-31', 'latest_nav': 100.0,
+            'previous_nav_date': '2026-01-30', 'previous_nav': 99.0,
+            'month_nav_date': '2025-12-31', 'month_nav': 98.0,
+            'year_nav_date': '2025-12-31', 'year_nav': 90.0,
+            'updated_at': app.iso_now(),
+        }
+        self.tracker.local_today = lambda: date(2026, 1, 31)
+        self.tracker._nav_entries_for_range = lambda *args, **kwargs: []
+        return {
+            'format_version': 2,
+            'source': {'type': 'CAMS_CONSOLIDATED_STATEMENT', 'statement_to': '2026-01-31'},
+            'investors': [{'ref': 'investor_1', 'name': 'Test Investor', 'emails': [], 'phone': None,
+                           'address': {}, 'pan': 'ABCDE1234F'}],
+            'funds': [{'investor_ref': 'investor_1', 'scheme_code': '100001', 'scheme_name': 'Test Fund',
+                       'folios': ['FOLIO-1'], 'sip': {'enabled': False, 'amount': 0, 'day': None},
+                       'closing_balance': {'valuation_date': '2026-01-31', 'units': 10, 'cost_value': 1000, 'nav': 100},
+                       'history': {'transactions': [transaction]}}],
+        }
+
+    def test_exact_historical_sip_transactions_with_empty_blocks_are_preserved(self):
+        doc = self._base_document({
+            'date': '2021-03-10', 'type': 'sip', 'amount': 100,
+            'units': 1, 'nav': 100, 'charges': 0, 'cashflow': -100,
+            'folio': 'FOLIO-1', 'note': 'Systematic Investment'
+        })
+        fund = doc['funds'][0]
+        fund['closing_balance'].update({'units': 3, 'cost_value': 300, 'market_value': 300})
+        fund['history'] = {
+            'sip_blocks': [],
+            'transactions': [
+                {'date': '2021-03-10', 'type': 'sip', 'amount': 100, 'units': 1,
+                 'nav': 100, 'charges': 0, 'cashflow': -100, 'folio': 'FOLIO-1'},
+                {'date': '2021-03-25', 'type': 'sip', 'amount': 200, 'units': 2,
+                 'nav': 100, 'charges': 0, 'cashflow': -200, 'folio': 'FOLIO-1'},
+            ],
+        }
+        result = self.tracker.validate_import_document(doc)
+        self.assertFalse(result['errors'], result['errors'])
+        imported_sips = [tx for tx in result['funds'][0]['transactions'] if tx['txn_type'] == 'sip']
+        self.assertEqual(['2021-03-10', '2021-03-25'], [tx['txn_date'] for tx in imported_sips])
+        self.assertEqual([1, 2], [tx['units'] for tx in imported_sips])
+        self.assertTrue(all(tx['source'] == 'import' for tx in imported_sips))
+
+    def test_compact_sip_block_preserves_exact_allotments_without_nav_reconstruction(self):
+        doc = self._base_document({
+            'date': '2021-03-10', 'type': 'lumpsum', 'amount': 1,
+            'units': 0.01, 'nav': 100, 'cashflow': -1,
+        })
+        fund = doc['funds'][0]
+        fund['closing_balance'].update({'units': 59.947, 'cost_value': 9999.5, 'market_value': 9999.5})
+        fund['history'] = {
+            'sip_blocks': [{
+                'amount': 4999.75, 'charges': 0.25, 'count': 2,
+                'start_date': '2021-03-10', 'end_date': '2021-03-25',
+                'sip_day': 10, 'folio': 'FOLIO-1',
+                'allotments': [
+                    ['2021-03-10', 30.484, 164.0096],
+                    ['2021-03-25', 29.463, 169.6938],
+                ],
+            }],
+            'transactions': [],
+        }
+        self.tracker._nav_entries_for_range = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('exact compact SIP rows must not fetch or reconstruct historical NAVs'))
+        result = self.tracker.validate_import_document(doc)
+        self.assertFalse(result['errors'], result['errors'])
+        imported_sips = [tx for tx in result['funds'][0]['transactions'] if tx['txn_type'] == 'sip']
+        self.assertEqual(['2021-03-10', '2021-03-25'], [tx['txn_date'] for tx in imported_sips])
+        self.assertEqual([30.484, 29.463], [tx['units'] for tx in imported_sips])
+        self.assertEqual([164.0096, 169.6938], [tx['nav'] for tx in imported_sips])
+        self.assertEqual([-5000.0, -5000.0], [tx['cashflow'] for tx in imported_sips])
+        self.assertTrue(all(tx['source'] == 'compact_sip_block' for tx in imported_sips))
+
+    def test_compact_sip_block_rejects_count_mismatch(self):
+        doc = self._base_document({
+            'date': '2021-03-10', 'type': 'lumpsum', 'amount': 1,
+            'units': 0.01, 'nav': 100, 'cashflow': -1,
+        })
+        doc['funds'][0]['history'] = {
+            'sip_blocks': [{
+                'amount': 4999.75, 'charges': 0.25, 'count': 2,
+                'start_date': '2021-03-10', 'end_date': '2021-03-10',
+                'sip_day': 10, 'folio': 'FOLIO-1',
+                'allotments': [['2021-03-10', 30.484, 164.0096]],
+            }],
+            'transactions': [],
+        }
+        result = self.tracker.validate_import_document(doc)
+        self.assertTrue(any('count 2 does not match 1 allotment row' in error for error in result['errors']))
+
+    def test_import_unit_reconciliation_warning_is_suppressed_at_or_below_1000_rupees(self):
+        doc = self._base_document({
+            'date': '2026-01-10', 'type': 'sip', 'amount': 100,
+            'units': 1, 'nav': 100, 'charges': 0, 'cashflow': -100,
+        })
+        doc['funds'][0]['closing_balance']['units'] = 11  # 10 units × ₹100 NAV = exactly ₹1,000
+        result = self.tracker.validate_import_document(doc)
+        self.assertFalse(result['errors'], result['errors'])
+        self.assertFalse(any('imported transaction units' in warning for warning in result['warnings']))
+
+    def test_import_unit_reconciliation_warning_is_shown_above_1000_rupees(self):
+        doc = self._base_document({
+            'date': '2026-01-10', 'type': 'sip', 'amount': 100,
+            'units': 1, 'nav': 100, 'charges': 0, 'cashflow': -100,
+        })
+        doc['funds'][0]['closing_balance']['units'] = 12
+        result = self.tracker.validate_import_document(doc)
+        self.assertFalse(result['errors'], result['errors'])
+        warning = next(w for w in result['warnings'] if 'imported transaction units' in w)
+        self.assertIn('difference 11.0000 units', warning)
+        self.assertIn('estimated value difference ₹1,100.00 at NAV ₹100.0000', warning)
+
+    def test_adjustment_without_explicit_cashflow_is_rejected(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'adjustment', 'amount': 100, 'units': 1, 'nav': 100})
+        result = self.tracker.validate_import_document(doc)
+        self.assertTrue(any('adjustment transactions require an explicit cashflow' in error for error in result['errors']))
+
+    def test_explicit_zero_adjustment_is_preserved_with_raw_type_metadata(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'adjustment', 'amount': 100, 'units': 1, 'nav': 100, 'cashflow': 0})
+        result = self.tracker.validate_import_document(doc)
+        self.assertFalse(result['errors'], result['errors'])
+        tx = result['funds'][0]['transactions'][0]
+        self.assertEqual(0.0, tx['cashflow'])
+        self.assertEqual('adjustment', tx['raw_type_text'])
+
+    def test_adjustment_cashflow_and_raw_type_survive_database_insert(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'adjustment', 'amount': 100, 'units': 1, 'nav': 100, 'cashflow': 0})
+        result = self.tracker.validate_import_document(doc)
+        self.assertFalse(result['errors'], result['errors'])
+        normalized = result['funds'][0]
+        payload = {
+            'profile_id': 1, 'scheme_code': normalized['scheme_code'],
+            'scheme_name': normalized['scheme_name'], 'units': normalized['units'],
+            'invested': normalized['invested'], 'initial_date': normalized['initial_date'],
+            'sip_enabled': False, 'sip_amount': 0, 'sip_day': None,
+            'folios': ['FOLIO-1'],
+        }
+        holding_id = self.db.import_fund(payload, normalized['transactions'])
+        persisted = self.db.transactions(holding_id)[0]
+        self.assertEqual('adjustment', persisted['raw_type_text'])
+        self.assertEqual('adjustment', persisted['txn_type'])
+        self.assertEqual(0.0, persisted['cashflow'])
+
+    def test_positive_purchase_cashflow_is_rejected(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'sip', 'amount': 100, 'units': 1, 'nav': 100, 'cashflow': 100})
+        result = self.tracker.validate_import_document(doc)
+        self.assertTrue(any('purchase/SIP cashflow must be negative when principal or charges are non-zero' in error for error in result['errors']))
+
+    def test_zero_purchase_cashflow_is_rejected_when_principal_is_nonzero(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'sip', 'amount': 100, 'units': 1, 'nav': 100, 'cashflow': 0})
+        result = self.tracker.validate_import_document(doc)
+        self.assertTrue(any('purchase/SIP cashflow must be negative' in error for error in result['errors']))
+
+    def test_negative_redemption_cashflow_is_rejected(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'sell', 'amount': 100, 'units': -1, 'nav': 100, 'cashflow': -100})
+        result = self.tracker.validate_import_document(doc)
+        self.assertTrue(any('sale/redemption cashflow must be positive when net proceeds are non-zero' in error for error in result['errors']))
+
+    def test_positive_fee_cashflow_is_rejected(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'fee', 'amount': 10, 'units': 0, 'nav': 100, 'cashflow': 10})
+        result = self.tracker.validate_import_document(doc)
+        self.assertTrue(any('fee cashflow must be negative when the fee amount is non-zero' in error for error in result['errors']))
+
+    def test_unknown_transaction_type_is_rejected_not_relabelled(self):
+        doc = self._base_document({'date': '2026-01-10', 'type': 'mystery_type', 'amount': 100, 'units': 1, 'nav': 100, 'cashflow': 0})
+        result = self.tracker.validate_import_document(doc)
+        self.assertTrue(any('unsupported type' in error for error in result['errors']))
+
+class PortfolioMonthlyGraphTests(TrackerTestBase):
+    def _insert_snapshots(self, holding_id, rows):
+        with self.db.conn() as c:
+            c.executemany(
+                "INSERT INTO daily_portfolio_snapshot(holding_id,snapshot_date,units_held,invested_amount,value,calculated_at) VALUES(?,?,?,?,?,?)",
+                [(holding_id, day, units, invested, value, app.iso_now()) for day, units, invested, value in rows],
+            )
+
+    def test_profile_monthly_graph_aggregates_all_holdings_and_adjusts_for_sip(self):
+        initial_one = {
+            'txn_type': 'initial', 'txn_date': '2025-12-10', 'amount': 1000,
+            'cashflow': -1000, 'units': 100, 'nav': 10,
+        }
+        sip_one = {
+            'txn_type': 'sip', 'txn_date': '2026-01-16', 'amount': 500,
+            'cashflow': -500, 'units': 50, 'nav': 10,
+        }
+        first = self.add_fund(
+            code='100001', name='First Fund', profile_id=1,
+            transactions=[initial_one, sip_one],
+        )
+        second = self.add_fund(
+            code='100002', name='Second Fund', profile_id=1,
+            transactions=[{
+                'txn_type': 'initial', 'txn_date': '2025-12-10', 'amount': 2000,
+                'cashflow': -2000, 'units': 200, 'nav': 10,
+            }],
+        )
+        # This holding must not leak into profile 1's monthly portfolio series.
+        other = self.add_fund(
+            code='100003', name='Other Investor Fund', profile_id=2,
+            transactions=[{
+                'txn_type': 'initial', 'txn_date': '2025-12-10', 'amount': 9000,
+                'cashflow': -9000, 'units': 900, 'nav': 10,
+            }],
+        )
+        # Seed holdings are deliberately populated with their matching statement
+        # closing units/cost so the snapshot-to-ledger reconciliation is meaningful.
+        with self.db.conn() as c:
+            c.execute('UPDATE holdings SET units=150, invested=1500 WHERE id=?', (first,))
+            c.execute('UPDATE holdings SET units=200, invested=2000 WHERE id=?', (second,))
+            c.execute('UPDATE holdings SET units=900, invested=9000 WHERE id=?', (other,))
+        today = date(2026, 1, 31)
+        self.tracker.local_today = lambda: today
+        self.tracker.graph_period_range = lambda holding_id, period: (date(2026, 1, 1), today)
+        self.tracker.ensure_graph_nav_history = lambda *args, **kwargs: None
+        market_dates = [date(2025, 12, 31), date(2026, 1, 15), date(2026, 1, 31)]
+        self.tracker.graph_nav_entries = lambda code, start, end: [(d, 10.0) for d in market_dates]
+        self._insert_snapshots(first, [
+            ('2025-12-31', 100, 1000, 1000),
+            ('2026-01-15', 100, 1000, 1100),
+            ('2026-01-31', 150, 1500, 1800),
+        ])
+        self._insert_snapshots(second, [
+            ('2025-12-31', 200, 2000, 2000),
+            ('2026-01-15', 200, 2000, 2000),
+            ('2026-01-31', 200, 2000, 2200),
+        ])
+
+        result = self.tracker.generate_portfolio_monthly_dataset(1, '1m')
+        self.assertEqual(2, result['holding_count'])
+        self.assertEqual(1, len(result['months']))
+        month = result['months'][0]
+        self.assertTrue(month['data_complete'])
+        self.assertEqual('MTD', month['tag'])
+        self.assertAlmostEqual(3000, month['opening_value'])
+        self.assertAlmostEqual(4000, month['closing_value'])
+        self.assertAlmostEqual(500, month['net_contributions'])
+        self.assertAlmostEqual(500, month['profit'])
+        self.assertAlmostEqual(500 / 3250 * 100, month['return_pct'])
+
+    def test_missing_active_holding_history_suppresses_month_result(self):
+        fid = self.add_fund(
+            code='100001', name='Unvalued Fund', profile_id=1,
+            transactions=[{
+                'txn_type': 'initial', 'txn_date': '2025-12-10', 'amount': 1000,
+                'cashflow': -1000, 'units': 100, 'nav': 10,
+            }],
+        )
+        today = date(2026, 1, 31)
+        self.tracker.local_today = lambda: today
+        self.tracker.graph_period_range = lambda holding_id, period: (date(2026, 1, 1), today)
+        self.tracker.ensure_graph_nav_history = lambda *args, **kwargs: None
+        self.tracker.graph_nav_entries = lambda code, start, end: [(date(2025, 12, 31), 10.0), (today, 11.0)]
+        self.tracker.build_graph_snapshots = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('synthetic snapshot failure'))
+
+        result = self.tracker.generate_portfolio_monthly_dataset(1, '1m')
+        month = result['months'][0]
+        self.assertFalse(month['data_complete'])
+        self.assertIsNone(month['opening_value'])
+        self.assertIsNone(month['closing_value'])
+        self.assertIsNone(month['profit'])
+        self.assertIsNone(month['return_pct'])
+        self.assertTrue(any('Unvalued Fund' in warning for warning in result['warnings']))
 
 
 class ExportAndSerializationTests(TrackerTestBase):
@@ -1709,7 +2303,7 @@ class LatestNavImportRegressionTests(TrackerTestBase):
         self.assertEqual(112.2447, snap['last_nav'])
         self.assertEqual('2026-08-19', snap['previous_nav_date'])
         self.assertEqual(100.0, snap['previous_nav'])
-        self.assertEqual('2026-08-03', snap['month_nav_date'])
+        self.assertEqual('2026-07-31', snap['month_nav_date'])
         self.assertEqual(100.0, snap['month_nav'])
         self.assertEqual('2026-01-01', snap['year_nav_date'])
         self.assertEqual(100.0, snap['year_nav'])
@@ -2464,6 +3058,40 @@ class TransactionEditingTests(TrackerTestBase):
         self.assertAlmostEqual(after['invested'], before['invested'] - 1000)
         self.assertEqual([], self.db.transactions(fid))
 
+    def test_delete_imported_statement_purchase_preserves_authoritative_closing_balance(self):
+        fid = self.add_fund(transactions=[{
+            'txn_type': 'sip', 'txn_date': '2021-12-20', 'amount': 4999.75,
+            'cashflow': -5000.0, 'units': 108.8796, 'nav': 45.92, 'charges': 0.25,
+            'source': 'compact_sip_block', 'note': 'Imported historical allotment'
+        }])
+        before = self.db.get_fund(fid)
+        tx = self.db.transactions(fid)[0]
+
+        result = self.db.delete_transaction(fid, tx['id'])
+        after = self.db.get_fund(fid)
+
+        self.assertTrue(result['balance_preserved'])
+        self.assertAlmostEqual(before['units'], after['units'])
+        self.assertAlmostEqual(before['invested'], after['invested'])
+        self.assertEqual([], self.db.transactions(fid))
+
+    def test_delete_legacy_imported_purchase_preserves_statement_balance(self):
+        fid = self.add_fund(transactions=[{
+            'txn_type': 'sip', 'txn_date': '2021-12-20', 'amount': 4999.75,
+            'cashflow': -5000.0, 'units': 108.8796, 'nav': 45.92, 'charges': 0.25,
+            'source': 'compressed_sip', 'note': 'Legacy reconstructed SIP'
+        }])
+        before = self.db.get_fund(fid)
+        tx = self.db.transactions(fid)[0]
+
+        result = self.db.delete_transaction(fid, tx['id'])
+        after = self.db.get_fund(fid)
+
+        self.assertTrue(result['balance_preserved'])
+        self.assertAlmostEqual(before['units'], after['units'])
+        self.assertAlmostEqual(before['invested'], after['invested'])
+        self.assertEqual([], self.db.transactions(fid))
+
     def test_partial_sell_reduces_invested_pro_rata(self):
         fid = self.add_fund(transactions=[{
             'txn_type': 'sip', 'txn_date': '2026-08-01', 'amount': 10000,
@@ -3186,6 +3814,9 @@ class AmfiLatestNavTests(TrackerTestBase):
 
     def test_amfi_latest_snapshot_retries_second_amfi_endpoint(self):
         raw = 'Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date\n125497;INF;INF2;SBI Example Fund;Direct Plan;Growth;100.25;20-Aug-2026\n'
+        self.db.set_setting('nav_source_mode', 'manual')
+        self.db.set_setting('nav_manual_latest_primary', 'https://portal.amfiindia.com/spages/NAVAll.txt')
+        self.db.set_setting('nav_manual_latest_backup', 'https://portal.amfiindia.com/spages/NAVAllBackup.txt')
         calls = []
         original = app.request_bytes
         def fake_request(url, **kwargs):
@@ -3239,7 +3870,7 @@ class AmfiReferenceArchitectureHardeningTests(TrackerTestBase):
         self.tracker._compute_nav_reference = lambda code, rec: (calls.append(code) or {
             'scheme_code': code, 'latest_nav_date': '2026-08-20', 'latest_nav': 101.0,
             'previous_nav_date': '2026-08-19', 'previous_nav': 99.0,
-            'month_nav_date': '2026-08-03', 'month_nav': 98.0,
+            'month_nav_date': '2026-07-31', 'month_nav': 98.0,
             'year_nav_date': '2026-01-01', 'year_nav': 90.0,
             'updated_at': app.iso_now(),
         })
@@ -3281,7 +3912,7 @@ class AmfiReferenceArchitectureHardeningTests(TrackerTestBase):
         self.tracker._compute_nav_reference = lambda code, rec: (calls.append(code) or {
             'scheme_code': code, 'latest_nav_date': '2026-08-20', 'latest_nav': 100.0,
             'previous_nav_date': '2026-08-19', 'previous_nav': 99.0,
-            'month_nav_date': '2026-08-03', 'month_nav': 97.0,
+            'month_nav_date': '2026-07-31', 'month_nav': 97.0,
             'year_nav_date': '2026-01-01', 'year_nav': 91.0,
             'updated_at': app.iso_now(),
         })
@@ -3297,7 +3928,7 @@ class AmfiReferenceArchitectureHardeningTests(TrackerTestBase):
         self.tracker._compute_nav_reference = lambda code, rec: {
             'scheme_code': code, 'latest_nav_date': '2026-08-20', 'latest_nav': 120.0,
             'previous_nav_date': '2026-08-19', 'previous_nav': 119.0,
-            'month_nav_date': '2026-08-03', 'month_nav': 110.0,
+            'month_nav_date': '2026-07-31', 'month_nav': 110.0,
             'year_nav_date': '2026-01-01', 'year_nav': 90.0,
             'updated_at': app.iso_now(),
         }
@@ -3305,4 +3936,4 @@ class AmfiReferenceArchitectureHardeningTests(TrackerTestBase):
         self.assertEqual(120.0, self.db.get_fund(fid1)['last_nav'])
         self.assertEqual(120.0, self.db.get_fund(fid2)['last_nav'])
         self.assertEqual('2026-08-19', self.db.get_fund(fid1)['previous_nav_date'])
-        self.assertEqual('2026-08-03', self.db.get_fund(fid2)['month_nav_date'])
+        self.assertEqual('2026-07-31', self.db.get_fund(fid2)['month_nav_date'])

@@ -26,6 +26,30 @@ class HistoricalGraphTests(unittest.TestCase):
         self.assertAlmostEqual(rows[1]['units_held'],15); self.assertAlmostEqual(rows[1]['invested_amount'],1500); self.assertAlmostEqual(rows[1]['value'],1575)
         # 4-Aug: 2/15 of the holding cost is redeemed pro-rata.
         self.assertAlmostEqual(rows[2]['units_held'],13); self.assertAlmostEqual(rows[2]['invested_amount'],1300); self.assertAlmostEqual(rows[2]['value'],1430)
+    def test_snapshot_handles_legacy_positive_switch_out_and_negative_switch_in_units(self):
+        now = app.iso_now()
+        with self.db.conn() as c:
+            # Replace setUp's ordinary transactions so this test isolates legacy signs.
+            c.execute("DELETE FROM transactions WHERE holding_id=?", (self.hid,))
+            c.execute(
+                "INSERT INTO graph_nav_history(scheme_code,nav_date,nav,fetched_at) VALUES(?,?,?,?)",
+                ('999999', '2026-08-02', 102, now),
+            )
+            for txn_date, txn_type, amount, units in [
+                ('2026-08-01', 'initial', 1000, 100),
+                ('2026-08-02', 'switch_out', 200, 20),
+                ('2026-08-03', 'switch_in', 0, -5),
+                ('2026-08-04', 'sell', 100, 10),
+            ]:
+                c.execute(
+                    "INSERT INTO transactions(holding_id,txn_type,txn_date,amount,cashflow,units,nav,charges,folio,source,note,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (self.hid, txn_type, txn_date, amount, 0, units, 100, 0, 'F', 'legacy-test', '', now),
+                )
+        self.tr.build_graph_snapshots(self.hid, app.date(2026, 8, 1), app.date(2026, 8, 4))
+        rows = self.tr.graph_snapshots(self.hid, app.date(2026, 8, 1), app.date(2026, 8, 4))
+        self.assertEqual([100, 80, 85, 75], [row['units_held'] for row in rows])
+
     def test_snapshot_invalidation_on_transaction_change(self):
         self.tr.build_graph_snapshots(self.hid,app.date(2026,8,1),app.date(2026,8,4))
         self.tr.invalidate_graph_snapshots(self.hid,'2026-08-03')

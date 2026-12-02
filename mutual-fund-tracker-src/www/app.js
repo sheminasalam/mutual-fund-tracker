@@ -136,10 +136,20 @@ function getFilteredFunds(){
 function getVisibleFundsForExport(){return getFilteredFunds();}
 function aggregateRows(rows){
  const total={value:0,invested:0,profit:0,day_change:0,month_change:0,year_change:0};
- for(const r of rows){for(const k of Object.keys(total)){const v=Number(r?.[k]);if(Number.isFinite(v))total[k]+=v;}}
+ let monthIncomplete=false;
+ let monthAlignment=null;
+ for(const r of rows){
+  if(r?.month_change==null)monthIncomplete=true;
+  const monthAlignmentKey=`${r?.nav_date||''}|${r?.month_nav_date||''}`;
+  if(!r?.nav_date||!r?.month_nav_date)monthIncomplete=true;
+  if(monthAlignment!==null&&monthAlignment!==monthAlignmentKey)monthIncomplete=true;
+  if(monthAlignment===null)monthAlignment=monthAlignmentKey;
+  for(const k of Object.keys(total)){const raw=r?.[k];if(raw==null||raw==='')continue;const v=Number(raw);if(Number.isFinite(v))total[k]+=v;}
+ }
+ if(monthIncomplete)total.month_change=null;
  total.profit_pct=total.invested?total.profit/total.invested*100:null;
  total.day_pct=(total.value-total.day_change)!==0?total.day_change/(total.value-total.day_change)*100:null;
- total.month_pct=(total.value-total.month_change)!==0?total.month_change/(total.value-total.month_change)*100:null;
+ total.month_pct=monthIncomplete?null:((total.value-total.month_change)!==0?total.month_change/(total.value-total.month_change)*100:null);
  total.xirr=null;
  return total;
 }
@@ -160,10 +170,12 @@ function clearFundFilters(){fundFilters={search:'',sip:'all',returns:'all',plan:
 function setPortfolioTab(tab){activePortfolioTab=tab==='graphs'?'graphs':'table';localStorage.setItem('mft_portfolio_tab',activePortfolioTab);document.getElementById('portfolioTableTab')?.classList.toggle('is-active',activePortfolioTab==='table');document.getElementById('portfolioGraphsTab')?.classList.toggle('is-active',activePortfolioTab==='graphs');document.getElementById('portfolioTablePanel')?.classList.toggle('hidden',activePortfolioTab!=='table');document.getElementById('portfolioGraphsPanel')?.classList.toggle('hidden',activePortfolioTab!=='graphs');ensurePersistentTableScrollbar();if(activePortfolioTab==='graphs')renderGraphs();}
 window.setPortfolioTab=setPortfolioTab;
 function graphLabel(name){const sp=splitFundName(name||'');return sp.sub?`${sp.main} — ${sp.sub}`:sp.main;}
-let graphSelectedFunds=[];let graphPeriod=localStorage.getItem('mft_graph_period')||'1y';let graphJobPoll=null;
+let graphSelectedFunds=[];let graphSelectionInitialized=false;let graphSelectionProfile=null;let graphPeriod=localStorage.getItem('mft_graph_period')||'1y';let graphJobPoll=null;let monthlyGraphPeriod=localStorage.getItem('mft_monthly_graph_period')||'1y';let monthlyGraphJobPoll=null;
 const GRAPH_PARAMETERS={total_value:'Total Value',total_invested:'Total Invested',day_change:'Day Change',profit_pct:'Profit %'};
 function renderGraphFundPicker(){
  const host=document.getElementById('graphFundPicker');if(!host)return;
+ const profileKey=String(activeProfileId??'');
+ if((funds||[]).length&&(!graphSelectionInitialized||graphSelectionProfile!==profileKey)){graphSelectedFunds=(funds||[]).map(f=>Number(f.id));graphSelectionInitialized=true;graphSelectionProfile=profileKey;}
  const selected=new Set(graphSelectedFunds.map(Number));
  host.innerHTML=(funds||[]).map(f=>`<label class="graph-fund-option"><input type="checkbox" value="${f.id}" ${selected.has(Number(f.id))?'checked':''}><span>${escapeHtml(graphLabel(f.fund_name))}</span></label>`).join('');
  host.querySelectorAll('input').forEach(cb=>cb.addEventListener('change',()=>{graphSelectedFunds=[...host.querySelectorAll('input:checked')].map(x=>Number(x.value));updateGraphFundCount();}));
@@ -172,10 +184,10 @@ function renderGraphFundPicker(){
 function updateGraphFundCount(){const el=document.getElementById('graphFundCount');if(el)el.textContent=`${graphSelectedFunds.length} fund${graphSelectedFunds.length===1?'':'s'} selected`;}
 function selectedGraphParameters(){return [...document.querySelectorAll('#graphParameterPicker input:checked')].map(x=>x.value);}
 function setGraphPeriod(period){graphPeriod=period;localStorage.setItem('mft_graph_period',period);document.querySelectorAll('#graphPeriodPicker button').forEach(b=>b.classList.toggle('is-active',b.dataset.period===period));}
+function setMonthlyGraphPeriod(period){monthlyGraphPeriod=period;localStorage.setItem('mft_monthly_graph_period',period);document.querySelectorAll('#monthlyGraphPeriodPicker button').forEach(b=>b.classList.toggle('is-active',b.dataset.period===period));}
 function renderGraphs(){
  renderGraphFundPicker();
  setGraphPeriod(graphPeriod);
- if(!graphSelectedFunds.length && funds.length){graphSelectedFunds=funds.map(f=>Number(f.id));renderGraphFundPicker();}
  updateGraphFundCount();
  const grid=document.getElementById('historicalGraphGrid');if(grid && !grid.dataset.ready) grid.innerHTML='<div class="graph-empty">Choose the funds and parameters, then select Build Graph.</div>';
 }
@@ -189,6 +201,143 @@ function renderGraphStats(stats,params){
  const panels=[];
  for(let i=0;i<list.length;i+=2) panels.push(list.slice(i,i+2));
  return `<div class="graph-stats-grid" aria-label="Historical statistics">${panels.map((panel)=>`<div class="graph-stats"><div class="graph-stat-head"><span>Parameter</span><span>Maximum</span><span>Median</span><span>Minimum</span></div>${panel.map(({param,s})=>`<div class="graph-stat-row"><span class="graph-stat-param">${escapeHtml(graphParamLabel(param))}</span><span>${graphStatText(param,s.max)}<small>${s.max_date?formatDate(s.max_date):''}</small></span><span>${graphStatText(param,s.median)}</span><span>${graphStatText(param,s.min)}<small>${s.min_date?formatDate(s.min_date):''}</small></span></div>`).join('')}</div>`).join('')}</div>`;
+}
+function renderPortfolioMonthlyGraph(dataset){
+ const host=document.getElementById('portfolioMonthlyPerformance');if(!host)return;
+ const months=Array.isArray(dataset?.months)?dataset.months:[];
+ if(!months.length){host.innerHTML='<div class="graph-empty">Monthly portfolio performance will appear here after the graph is built.</div>';return;}
+ const exactMoney=v=>v==null?'—':`${Number(v)<0?'-':''}₹${Math.abs(Number(v)).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}`;
+ const exactPct=v=>v==null?'—':`${Number(v).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}%`;
+ const compactMoney=v=>`₹${Math.abs(Number(v)||0).toLocaleString('en-IN',{notation:'compact',maximumFractionDigits:1})}`;
+ const latestValue=dataset?.latest_portfolio_value;
+ const latestValueLabel=latestValue==null?'—':exactMoney(latestValue);
+ const latestValueDate=dataset?.latest_valuation_date?`As of ${dataset.latest_valuation_date} · each holding uses its latest NAV on or before this date`:'Common-date valuation unavailable';
+ host.innerHTML=`<section class="portfolio-monthly-card">
+  <div class="portfolio-monthly-head"><div><h3>Portfolio monthly performance</h3><span>Cashflow-adjusted return · Modified Dietz</span></div><div class="portfolio-monthly-head-right"><div class="portfolio-monthly-current-value"><span>Portfolio value</span><strong>${escapeHtml(latestValueLabel)}</strong><small>${escapeHtml(latestValueDate)}</small></div><div class="portfolio-monthly-legend"><span><i class="monthly-swatch profit-positive"></i><i class="monthly-swatch profit-negative"></i>Profit / loss</span><span><i class="monthly-swatch return-positive"></i><i class="monthly-swatch return-negative"></i>Return %</span></div></div></div>
+  <div class="portfolio-monthly-viewport" aria-label="Scrollable monthly portfolio performance chart"><div class="portfolio-monthly-chart"></div></div>
+  <div class="portfolio-monthly-note">₹ axis: monthly profit or loss · Right axis: monthly return · Negative values extend below zero. Portfolio value uses a common valuation cutoff; each holding uses its latest NAV on or before that date. Hover over a bar for the month details.</div>
+ </section>`;
+ const viewport=host.querySelector('.portfolio-monthly-viewport');
+ const chart=host.querySelector('.portfolio-monthly-chart');
+ if(!viewport||!chart)return;
+ const left=66,right=70,top=58,plotHeight=244,bottom=74,height=top+plotHeight+bottom;
+ const halfHeight=plotHeight/2-18;
+ const validProfit=months.filter(m=>m.data_complete&&m.profit!=null&&Number.isFinite(Number(m.profit)));
+ const validReturn=months.filter(m=>m.data_complete&&m.return_pct!=null&&Number.isFinite(Number(m.return_pct)));
+ const maxProfit=Math.max(1,...validProfit.map(m=>Math.abs(Number(m.profit))));
+ const maxReturn=Math.max(1,...validReturn.map(m=>Math.abs(Number(m.return_pct))));
+ const valueColor=v=>Number(v)<0?'#dc3545':'#16834a';
+ const returnColor=v=>Number(v)<0?'#f28b82':'#2563eb';
+ const monthTooltip=m=>{
+  const contributionKnown=m.net_contributions!=null&&Number.isFinite(Number(m.net_contributions));
+  const contribution=contributionKnown?Number(m.net_contributions):null;
+  const flowText=!contributionKnown?'Cashflow unavailable':contribution>0?`Net contributions: ${exactMoney(contribution)}`:contribution<0?`Net withdrawals: ${exactMoney(Math.abs(contribution))}`:`Net cash flow: ${exactMoney(0)}`;
+  const reasons=[];
+  if(m.cashflow_complete===false)reasons.push('Transaction cashflow incomplete; contribution and performance figures are suppressed.');
+  if(m.valuation_complete===false)reasons.push('Historical valuation incomplete; performance figures are suppressed.');
+  if(!reasons.length&&!m.data_complete)reasons.push('Performance data incomplete; figures are suppressed.');
+  return `${m.label}${m.tag?` · ${m.tag}`:''}\nProfit / loss: ${exactMoney(m.profit)}\nMonthly return: ${exactPct(m.return_pct)}\nOpening value: ${exactMoney(m.opening_value)}\nClosing value: ${exactMoney(m.closing_value)}\n${flowText}${reasons.length?'\n'+reasons.join(' '):''}`;
+ };
+ let initialScrollPending=true;
+ let lastDrawWidth=0;
+ const drawChart=()=>{
+  const measuredWidth=viewport.clientWidth||host.clientWidth||0;
+  if(measuredWidth<=0)return; // Graphs tab may still be hidden; ResizeObserver will retry when shown.
+  const available=Math.max(320,measuredWidth);
+  const minGroupPitch=months.length<=3?62:((window.innerWidth||900)<=640?116:140);
+  const fitPitch=(available-left-right)/months.length;
+  // Short periods fill the viewport; long periods retain a fixed minimum pitch and scroll.
+  const groupPitch=Math.max(minGroupPitch,fitPitch);
+  const width=Math.max(available,left+right+groupPitch*months.length);
+  const zeroY=top+plotHeight/2;
+  const yFor=(v,scale)=>zeroY-(Number(v)/scale)*halfHeight;
+  const barWidth=Math.min(24,Math.max(13,groupPitch*0.18));
+  const barGap=Math.max(8,barWidth*0.5);
+  let svg=`<svg class="portfolio-monthly-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Monthly portfolio profit and cashflow-adjusted percentage return">`;
+  svg+=`<text x="10" y="22" class="monthly-axis-title">Monthly profit / loss (₹)</text><text x="${width-10}" y="22" text-anchor="end" class="monthly-axis-title">Monthly return (%)</text>`;
+  for(let tick=0;tick<=4;tick++){
+   const ratio=1-tick/2;
+   const y=top+tick*plotHeight/4;
+   const moneyTick=ratio*maxProfit;
+   const percentTick=ratio*maxReturn;
+   svg+=`<line x1="${left}" y1="${y}" x2="${width-right}" y2="${y}" class="monthly-grid-line"/>`;
+   svg+=`<text x="${left-8}" y="${y+3.5}" text-anchor="end" class="monthly-axis-label">${ratio===0?'₹0':`${ratio<0?'-':''}${compactMoney(moneyTick)}`}</text>`;
+   svg+=`<text x="${width-right+8}" y="${y+3.5}" text-anchor="start" class="monthly-axis-label">${percentTick.toLocaleString('en-IN',{maximumFractionDigits:1})}%</text>`;
+  }
+  svg+=`<line x1="${left}" y1="${zeroY}" x2="${width-right}" y2="${zeroY}" class="monthly-zero-line"/>`;
+  months.forEach((m,index)=>{
+   const center=left+groupPitch*(index+0.5);
+   const valueX=center-(barWidth+barGap/2);
+   const returnX=center+(barGap/2);
+   const valuationComplete=Boolean(m.data_complete);
+   const hasProfit=valuationComplete&&m.profit!=null&&Number.isFinite(Number(m.profit));
+   const hasReturn=valuationComplete&&m.return_pct!=null&&Number.isFinite(Number(m.return_pct));
+   const tooltip=escapeHtml(monthTooltip(m));
+   if(!valuationComplete){
+    svg+=`<rect x="${center-groupPitch/2+3}" y="${top}" width="${groupPitch-6}" height="${plotHeight}" fill="transparent"><title>${tooltip}</title></rect>`;
+    svg+=`<text x="${center}" y="${zeroY-7}" text-anchor="middle" class="monthly-unavailable-label">—</text>`;
+   }else{
+    let profitLabelY=null,returnLabelY=null;
+    if(hasProfit){
+     const profit=Number(m.profit);
+     const profitY=yFor(profit,maxProfit);
+     const profitHeight=Math.max(1,Math.abs(zeroY-profitY));
+     const profitTop=Math.min(zeroY,profitY);
+     profitLabelY=profit>=0?profitTop-7:profitTop+profitHeight+13;
+     svg+=`<rect x="${valueX}" y="${profitTop}" width="${barWidth}" height="${profitHeight}" rx="3" fill="${valueColor(profit)}"><title>${tooltip}</title></rect>`;
+    }
+    if(hasReturn){
+     const ret=Number(m.return_pct);
+     const retY=yFor(ret,maxReturn);
+     const returnHeight=Math.max(1,Math.abs(zeroY-retY));
+     const returnTop=Math.min(zeroY,retY);
+     returnLabelY=ret>=0?returnTop-19:returnTop+returnHeight+25;
+     svg+=`<rect x="${returnX}" y="${returnTop}" width="${barWidth}" height="${returnHeight}" rx="3" fill="${returnColor(ret)}"><title>${tooltip}</title></rect>`;
+    }
+    // Keep exact series labels on separate rows when bar heights are similar.
+    if(hasProfit&&hasReturn&&Math.abs(profitLabelY-returnLabelY)<12){
+     if(Number(m.profit)>=0&&Number(m.return_pct)>=0)returnLabelY=profitLabelY-12;
+     else if(Number(m.profit)<0&&Number(m.return_pct)<0)returnLabelY=profitLabelY+12;
+    }
+    if(hasProfit){
+     const profit=Number(m.profit);
+     svg+=`<text x="${valueX+barWidth/2}" y="${profitLabelY}" text-anchor="middle" class="monthly-value-label" fill="${valueColor(profit)}">${escapeHtml(exactMoney(profit))}</text>`;
+    }else{
+     svg+=`<rect x="${valueX}" y="${zeroY-1}" width="${barWidth}" height="2" fill="transparent"><title>${tooltip}</title></rect>`;
+     svg+=`<text x="${valueX+barWidth/2}" y="${zeroY-7}" text-anchor="middle" class="monthly-unavailable-label">—</text>`;
+    }
+    if(hasReturn){
+     const ret=Number(m.return_pct);
+     svg+=`<text x="${returnX+barWidth/2}" y="${returnLabelY}" text-anchor="middle" class="monthly-value-label" fill="${returnColor(ret)}">${escapeHtml(exactPct(ret))}</text>`;
+    }else{
+     svg+=`<rect x="${returnX}" y="${zeroY-1}" width="${barWidth}" height="2" fill="transparent"><title>${tooltip}</title></rect>`;
+     svg+=`<text x="${returnX+barWidth/2}" y="${zeroY+17}" text-anchor="middle" class="monthly-unavailable-label">—</text>`;
+    }
+   }
+   svg+=`<text x="${center}" y="${top+plotHeight+31}" text-anchor="middle" class="monthly-month-label">${escapeHtml(m.label||m.month_key||'')}</text>`;
+   if(m.tag)svg+=`<text x="${center}" y="${top+plotHeight+47}" text-anchor="middle" class="monthly-month-tag">${escapeHtml(m.tag)}</text>`;
+  });
+  svg+='</svg>';
+  chart.innerHTML=svg;
+  lastDrawWidth=measuredWidth;
+  if(initialScrollPending){
+   initialScrollPending=false;
+   requestAnimationFrame(()=>{viewport.scrollLeft=Math.max(0,viewport.scrollWidth-viewport.clientWidth);});
+  }
+ };
+ if(host._portfolioMonthlyResizeObserver)host._portfolioMonthlyResizeObserver.disconnect();
+ if(typeof ResizeObserver!=='undefined'){
+  host._portfolioMonthlyResizeObserver=new ResizeObserver(()=>{
+   const width=viewport.clientWidth||host.clientWidth||0;
+   if(width>0&&Math.abs(width-lastDrawWidth)>1)drawChart();
+  });
+  host._portfolioMonthlyResizeObserver.observe(viewport);
+ }else{
+  if(host._portfolioMonthlyWindowResize)window.removeEventListener('resize',host._portfolioMonthlyWindowResize);
+  host._portfolioMonthlyWindowResize=()=>drawChart();
+  window.addEventListener('resize',host._portfolioMonthlyWindowResize,{passive:true});
+ }
+ requestAnimationFrame(drawChart);
 }
 function renderHistoricalGraphs(dataset){
  const host=document.getElementById('historicalGraphGrid');if(!host)return;
@@ -246,9 +395,53 @@ function renderGraphGroup(hostId,params,byParam){
  chart.addEventListener('mousemove',showAt);chart.addEventListener('mouseleave',hide);chart.addEventListener('touchstart',showAt,{passive:true});chart.addEventListener('touchmove',showAt,{passive:true});chart.addEventListener('touchend',hide,{passive:true});
 }
 
+async function buildMonthlyPortfolioGraph(){
+ const loading=document.getElementById('monthlyGraphLoading');
+ const status=document.getElementById('monthlyGraphStatus');
+ const warnings=document.getElementById('monthlyGraphWarnings');
+ const host=document.getElementById('portfolioMonthlyPerformance');
+ if(!host)return;
+ loading?.classList.remove('hidden');
+ warnings?.classList.add('hidden');
+ host.innerHTML='';
+ if(status)status.textContent='Preparing monthly portfolio performance for all holdings…';
+ try{
+  const profile=activeProfileId==='all'?'all':(activeProfileId?Number(activeProfileId):'all');
+  const started=await api('./api/portfolio/monthly/start',{method:'POST',body:JSON.stringify({profile_id:profile,period:monthlyGraphPeriod})});
+  if(monthlyGraphJobPoll)clearInterval(monthlyGraphJobPoll);
+  monthlyGraphJobPoll=setInterval(async()=>{
+   try{
+    const job=await api('./api/portfolio/monthly/status/'+started.job_id);
+    const loadingText=document.getElementById('monthlyGraphLoadingText');
+    if(loadingText)loadingText.textContent=job.message||'Calculating…';
+    if(job.status==='completed'){
+     clearInterval(monthlyGraphJobPoll);monthlyGraphJobPoll=null;
+     loading?.classList.add('hidden');
+     if(job.result?.warnings?.length){warnings.innerHTML=job.result.warnings.map(w=>`<div>${escapeHtml(w)}</div>`).join('');warnings.classList.remove('hidden');}
+     renderPortfolioMonthlyGraph(job.result||{});
+     if(status)status.textContent=`${job.result?.holding_count||0} holdings · ${job.result?.period||monthlyGraphPeriod} · monthly chart ready.`;
+    }else if(job.status==='failed'){
+     clearInterval(monthlyGraphJobPoll);monthlyGraphJobPoll=null;
+     loading?.classList.add('hidden');
+     if(status)status.textContent='Monthly chart preparation failed';
+     host.innerHTML=`<div class="error-box"><strong>Unable to build monthly chart</strong><p>${escapeHtml(job.error||'Unknown error')}</p></div>`;
+    }
+   }catch(e){
+    clearInterval(monthlyGraphJobPoll);monthlyGraphJobPoll=null;
+    loading?.classList.add('hidden');
+    if(status)status.textContent=e.message;
+   }
+  },350);
+ }catch(e){
+  loading?.classList.add('hidden');
+  if(status)status.textContent=e.message;
+  host.innerHTML=`<div class="error-box"><strong>Unable to build monthly chart</strong><p>${escapeHtml(e.message)}</p></div>`;
+ }
+}
+
 async function buildGraphs(){
- const ids=graphSelectedFunds.length?graphSelectedFunds:(funds||[]).map(f=>Number(f.id));
- const params=selectedGraphParameters();if(!ids.length){exportToast('Select at least one fund');return;}if(!params.length){exportToast('Select at least one parameter');return;}
+ const ids=graphSelectedFunds;
+ const params=selectedGraphParameters();
  const loading=document.getElementById('graphLoading');const status=document.getElementById('graphStatus');const warnings=document.getElementById('graphWarnings');const grid=document.getElementById('historicalGraphGrid');
  loading?.classList.remove('hidden');warnings?.classList.add('hidden');grid&&(grid.innerHTML='');if(status)status.textContent='Preparing historical graph data…';
  try{
@@ -288,7 +481,7 @@ function exportPortfolioPng(){
  ctx.fillStyle='#101828';ctx.font='700 22px Arial';ctx.textAlign='left';ctx.textBaseline='alphabetic';ctx.fillText('Mutual Fund Tracker',24,32);
  ctx.font='700 15px Arial';ctx.fillStyle='#344054';ctx.fillText(title,24,58);
  ctx.font='12px Arial';ctx.fillStyle='#667085';
- const navDate=appSettings.nav_date||rows.reduce((min,r)=>r.nav_date&&(min==null||r.nav_date<min)?r.nav_date:min,null);
+ const navDate=rows.reduce((min,r)=>r.nav_date&&(min==null||r.nav_date<min)?r.nav_date:min,null);
  const last=appSettings.last_nav_refresh?formatDateTime(appSettings.last_nav_refresh):'';
  ctx.fillText(`NAV date: ${formatDate(navDate)||'—'}    Last refreshed: ${last||'—'}`,24,80);
  ctx.font='700 13px Arial';ctx.fillStyle='#111827';
@@ -782,7 +975,7 @@ window.downloadImportTemplate=downloadImportTemplate;
 function importFunds(){
  window.__importData=null; window.__importMapping={}; window.__sipMapping={}; window.__sipReconciliationMapping={};
  window.__importBusy=false;
- openModal('Import Mutual Fund Portfolio',`<div class="form"><div class="import-help"><h3>Import from an AI-generated JSON</h3><p>Upload compact v2 JSON from your CAMS/KFintech statement. The add-on extracts investor details, lets you consolidate the statement into an existing investor profile or create a new one, then shows a preview and explicit Import button. During import you will see live progress while SIP history is reconstructed and the portfolio is saved.</p><div class="import-warning"><strong>Important:</strong> Use the latest consolidated report, preferably today’s report. Imports are limited to statements generated within the last 10 days. Using an older report may cause transaction mismatches or other transaction errors during import.</div><div class="form-actions"><button type="button" class="secondary" onclick="copyImportPrompt()">Copy AI conversion prompt</button><button type="button" class="secondary" onclick="downloadImportTemplate()">Download JSON template</button></div></div><div class="field"><label>JSON file</label><input id="importFileInput" type="file" accept="application/json,.json" onchange="importJsonFile(this)"></div><div id="importPreview"><div class="hint">Choose a JSON file to analyse it. After successful validation, an Import button will appear here.</div></div><div class="form-actions"><button type="button" class="secondary" onclick="closeModal()">Close</button></div></div>`);
+ openModal('Import Mutual Fund Portfolio',`<div class="form"><div class="import-help"><h3>Import from an AI-generated JSON</h3><p>Upload v2 JSON from your CAMS/KFintech statement. The AI prompt requests exact completed transaction rows, including actual SIP allotment dates, NAVs and units, rather than reconstructing historical SIPs from schedules. The add-on validates the data, lets you match the investor profile, then shows a preview and explicit Import button.</p><div class="import-warning"><strong>Important:</strong> Use the latest consolidated report, preferably today’s report. Imports are limited to statements generated within the last 10 days. Using an older report may cause transaction mismatches or other transaction errors during import.</div><div class="form-actions"><button type="button" class="secondary" onclick="copyImportPrompt()">Copy AI conversion prompt</button><button type="button" class="secondary" onclick="downloadImportTemplate()">Download JSON template</button></div></div><div class="field"><label>JSON file</label><input id="importFileInput" type="file" accept="application/json,.json" onchange="importJsonFile(this)"></div><div id="importPreview"><div class="hint">Choose a JSON file to analyse it. After successful validation, an Import button will appear here.</div></div><div class="form-actions"><button type="button" class="secondary" onclick="closeModal()">Close</button></div></div>`);
 }
 window.importFunds=importFunds;
 function closeModal(){if(window.__importBusy){return} const modal=document.getElementById('modal'); modal.classList.remove('fund-editor-modal'); modal.classList.add('hidden'); document.body.classList.remove('modal-open')}
@@ -971,7 +1164,7 @@ window.selectScheme=selectScheme;
 window.submitAdd=submitAdd;
 function fundEditHtml(f,id){return `<form class="form fund-editor-form" onsubmit="submitEdit(event,${id})"><div class="grid2"><div class="field"><label>Units held</label><input id="e_units" type="number" min="0" step="0.0001" value="${f.units??0}" required></div><div class="field"><label>Total invested</label><input id="e_invested" type="number" min="0" step="0.01" value="${f.invested??0}" required></div></div><div class="field"><label>Initial holding date</label><input id="e_initial" lang="en-GB" type="date" value="${f.initial_date||''}"></div><div class="checkbox"><input id="e_sip" type="checkbox" ${f.sip_enabled?'checked':''} onchange="toggleEditSip()"><label for="e_sip">Enable monthly SIP</label></div><div id="e_sip_fields" style="display:${f.sip_enabled?'block':'none'}"><div class="grid2"><div class="field"><label>SIP amount</label><input id="e_sip_amount" type="number" min="0" step="0.01" value="${f.sip_amount??0}"></div><div class="field"><label>SIP day</label><input id="e_sip_day" type="number" min="1" max="31" value="${f.sip_day??10}"></div></div><div class="field"><label>First date the new SIP amount/date applies</label><input id="e_sip_effective" lang="en-GB" type="date"><div class="hint">Use the actual first SIP date for the new instruction. If the change only takes effect next month, choose that month's SIP date. If historical SIPs exist on/after this date, they will be rebuilt using the new amount/day and historical NAVs, and XIRR/current units will be recalculated.</div></div></div><div class="form-actions"><button type="submit" class="primary">Save Changes</button></div></form>`}
 function fundTransactionDetailsHtml(f,id){return `<div class="fund-transaction-tab"><div class="grid2"><div><b>Units</b><div class="big">${num(f.units,4)}</div></div><div><b>Current NAV</b><div class="big">${f.nav?num(f.nav,4):'—'}</div></div></div><div class="grid2"><div><b>Invested</b><div class="big">${money(f.invested)}</div></div><div><b>Last NAV date</b><div>${formatDate(f.nav_date||'—')}</div></div></div><div class="hint">Historical transactions are used for XIRR. Manual transactions are recorded as Purchase or Sell. Enter the NAV date and either amount or units; the add-on will obtain the NAV and calculate the other value before you confirm.</div><div class="field"><label>Add transaction</label><form class="form transaction-add-form" style="padding:0" onsubmit="previewTxn(event,${id})"><div class="grid2"><div class="field"><label>Type</label><select id="tx_type"><option value="buy">Purchase</option><option value="sell">Sell</option></select></div><div class="field"><label>NAV date</label><input id="tx_nav_date" lang="en-GB" type="date" required></div></div><div class="tx-input-choice"><div class="field"><label>Amount</label><input id="tx_amount" type="number" min="0" step="0.01"></div><div class="tx-or">OR</div><div class="field"><label>Units</label><input id="tx_units" type="number" min="0" step="0.0001"></div></div><div class="field"><label>Note (optional)</label><input id="tx_note"></div><div id="tx_quote" class="quote-box hidden"></div><div class="form-actions"><button class="primary" id="tx_preview_btn" type="submit">Get NAV & Preview</button><button class="secondary hidden" id="tx_confirm_btn" type="button" onclick="confirmTxn(${id})">Confirm & Record</button></div></form></div></div>`}
-function fundTransactionsTableHtml(f,id,tx){const typeLabel=t=>({initial:'Opening',sip:'SIP',lumpsum:'One-time Purchase',buy:'Purchase',sell:'Sell',adjustment:'Adjustment',switch_in:'Switch In',switch_out:'Switch Out',fee:'Fee'}[t]||t);return `<div class="fund-transactions-table-panel"><div class="hint transactions-tab-hint">Transaction history for this fund</div><div class="txn-list"><table><colgroup><col class="txn-date-col"><col class="txn-type-col"><col class="txn-cash-col"><col class="txn-units-col"><col class="txn-nav-col"><col class="txn-note-col"><col class="txn-action-col"></colgroup><thead><tr><th>NAV Date</th><th>Type</th><th>Cash flow</th><th>Units</th><th>NAV</th><th>Note</th><th>Action</th></tr></thead><tbody>${tx.map(t=>`<tr><td>${formatDate(t.txn_date)}</td><td>${typeLabel(t.txn_type)}</td><td class="${Number(t.cashflow)<0?'value-neg':Number(t.cashflow)>0?'value-pos':''}">${money(t.cashflow)}</td><td>${num(Math.abs(t.units),4)}</td><td>${t.nav?num(t.nav,4):'—'}</td><td>${escapeHtml(t.note||'')}</td><td><button type="button" class="tiny-btn danger" onclick="deleteTransaction(${id},${Number(t.id)},this)">Delete</button></td></tr>`).join('')||'<tr><td colspan="7">No transactions</td></tr>'}</tbody></table></div></div>`}
+function fundTransactionsTableHtml(f,id,tx){const typeLabel=t=>({initial:'Opening',sip:'SIP',lumpsum:'One-time Purchase',buy:'Purchase',sell:'Sell',adjustment:'Adjustment',switch_in:'Switch In',switch_out:'Switch Out',fee:'Fee'}[t]||t);const statementSources=new Set(['import','compressed_sip','compact_sip_block','import_reconciled_sip']);return `<div class="fund-transactions-table-panel"><div class="hint transactions-tab-hint">Transaction history for this fund</div><div class="txn-list"><table><colgroup><col class="txn-date-col"><col class="txn-type-col"><col class="txn-cash-col"><col class="txn-units-col"><col class="txn-nav-col"><col class="txn-note-col"><col class="txn-action-col"></colgroup><thead><tr><th>NAV Date</th><th>Type</th><th>Cash flow</th><th>Units</th><th>NAV</th><th>Note</th><th>Action</th></tr></thead><tbody>${tx.map(t=>{const preserve=statementSources.has(String(t.source||'').toLowerCase());return `<tr><td>${formatDate(t.txn_date)}</td><td>${typeLabel(t.txn_type)}</td><td class="${Number(t.cashflow)<0?'value-neg':Number(t.cashflow)>0?'value-pos':''}">${money(t.cashflow)}</td><td>${num(Math.abs(t.units),4)}</td><td>${t.nav?num(t.nav,4):'—'}</td><td>${escapeHtml(t.note||'')}</td><td><button type="button" class="tiny-btn danger" onclick="deleteTransaction(${id},${Number(t.id)},this,${preserve})">Delete</button></td></tr>`;}).join('')||'<tr><td colspan="7">No transactions</td></tr>'}</tbody></table></div></div>`}
 async function openFundEditor(id,tab='edit'){const f=funds.find(x=>x.id===id);if(!f)return;const tx=await api('./api/funds/'+id+'/transactions');pendingTxnQuote=null;const headAction=`<button type="button" class="blue-action-btn fund-delete-header-btn" onclick="deleteFund(${id})" title="Delete fund">Delete Fund</button><button type="button" class="blue-action-btn fund-close-header-btn" onclick="closeModal()" title="Close fund editor">Close</button>`;openModal(f.fund_name,`<div class="fund-editor"><div class="fund-tabs" role="tablist"><button type="button" class="fund-tab-btn ${tab==='edit'?'is-active':''}" onclick="switchFundTab(${id},'edit')">Edit SIP</button><button type="button" class="fund-tab-btn ${tab==='transact'?'is-active':''}" onclick="switchFundTab(${id},'transact')">Transact</button><button type="button" class="fund-tab-btn ${tab==='transactions'?'is-active':''}" onclick="switchFundTab(${id},'transactions')">Transactions</button></div><section id="fundTabEdit" class="fund-tab-panel ${tab==='edit'?'':'hidden'}" role="tabpanel">${fundEditHtml(f,id)}</section><section id="fundTabTransact" class="fund-tab-panel ${tab==='transact'?'':'hidden'}" role="tabpanel">${fundTransactionDetailsHtml(f,id)}</section><section id="fundTabTransactions" class="fund-tab-panel ${tab==='transactions'?'':'hidden'}" role="tabpanel">${fundTransactionsTableHtml(f,id,tx)}</section></div>`,headAction);const modal=document.getElementById('modal');modal?.classList.add('fund-editor-modal');const body=document.getElementById('modalBody');if(body)body.classList.toggle('fund-transactions-active',tab==='transactions');const txDate=document.getElementById('tx_nav_date');if(txDate)txDate.value=new Date().toISOString().slice(0,10);if(tab==='transact')setupTxnInputMode();}
 window.editFund=(id)=>openFundEditor(id,'edit');
 window.viewFund=(id)=>openFundEditor(id,'transactions');
@@ -988,27 +1181,67 @@ async function previewTxn(e,id){e.preventDefault();try{const amount=document.get
 window.previewTxn=previewTxn;
 async function confirmTxn(id){if(!pendingTxnQuote)return;try{const note=document.getElementById('tx_note')?.value||'';const q=pendingTxnQuote;await api('./api/funds/'+id+'/transactions',{method:'POST',body:JSON.stringify({txn_type:q.txn_type,txn_date:q.nav_date,amount:q.amount,units:q.units,nav:q.nav,note:note,input_mode:'calculated'})});pendingTxnQuote=null;closeModal();await load()}catch(err){alert(err.message)}}
 window.confirmTxn=confirmTxn;
-async function deleteTransaction(fundId,transactionId,button){if(!Number.isInteger(Number(transactionId)))return;const row=button?.closest('tr');const cells=row?[...row.cells].slice(0,2).map(c=>c.textContent.trim()).filter(Boolean):[];const label=cells.join(' – ')||'this transaction';if(!confirm('Delete '+label+'? This will remove its financial effect. A completed automatic SIP will be recorded as skipped for its cycle.'))return;try{button.disabled=true;await api('./api/funds/'+fundId+'/transactions',{method:'DELETE',body:JSON.stringify({transaction_id:Number(transactionId)})});await viewFund(fundId);await load()}catch(err){if(button)button.disabled=false;alert(err.message)}}
+async function deleteTransaction(fundId,transactionId,button,preserveStatementBalance=false){if(!Number.isInteger(Number(transactionId)))return;const row=button?.closest('tr');const cells=row?[...row.cells].slice(0,2).map(c=>c.textContent.trim()).filter(Boolean):[];const label=cells.join(' – ')||'this transaction';const message=preserveStatementBalance?'Delete '+label+' from the historical transaction ledger? The current units and invested value imported from the latest statement will be preserved.':'Delete '+label+'? This will remove its financial effect. A completed automatic SIP will be recorded as skipped for its cycle.';if(!confirm(message))return;try{button.disabled=true;await api('./api/funds/'+fundId+'/transactions',{method:'DELETE',body:JSON.stringify({transaction_id:Number(transactionId)})});await viewFund(fundId);await load()}catch(err){if(button)button.disabled=false;alert(err.message)}}
 window.confirmTxn=confirmTxn;
 window.deleteTransaction=deleteTransaction;
 async function openSettings(){
  appSettings=await api('./api/settings');
  const mins=Math.round((appSettings.refresh_interval_seconds||7200)/60);
  const niftyMins=Math.round((appSettings.nifty_poll_interval_seconds||0)/60);
+ const ns=appSettings.nav_source||{};
  openModal('Settings',`<form class="form" onsubmit="saveSettings(event)">
  <div class="field"><label>NAV update interval</label><select id="refreshInterval"><option value="5">Every 5 minutes</option><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60">Every 1 hour</option><option value="120">Every 2 hours</option><option value="360">Every 6 hours</option><option value="720">Every 12 hours</option><option value="1440">Every 24 hours</option></select><div class="hint">The setting is stored in the add-on database and survives restarts.</div></div>
  <div class="field"><label>NIFTY 50 update interval</label><select id="niftyInterval"><option value="0">Off</option><option value="1">Every 1 minute</option><option value="5">Every 5 minutes</option><option value="10">Every 10 minutes</option><option value="15">Every 15 minutes</option><option value="30">Every 30 minutes</option><option value="60">Every 1 hour</option></select><div class="hint">NIFTY updates only while the Market sensor is open (09:00–15:30 IST).</div></div>
+ <div class="field"><label>NAV source mode</label><select id="navSourceMode" onchange="toggleNavSourceMode()"><option value="remote">Remote configuration (GitHub)</option><option value="manual">Manual configuration</option></select><div class="hint">Remote mode checks your GitHub configuration at startup and every six hours. Manual URLs are retained when switching modes.</div></div>
+ <div id="remoteNavSourceFields" class="field"><div class="hint">Last check: ${ns.remote_last_check?escapeHtml(ns.remote_last_check):'Not checked'} · Last successful update: ${ns.remote_last_success?escapeHtml(ns.remote_last_success):'Not yet'} · ${ns.remote_error?`Last error: ${escapeHtml(ns.remote_error)}`:'No reported error'} · Revision ${Number(ns.remote_revision||0)}</div><button type="button" class="secondary" onclick="checkRemoteNavSources()">Check remote configuration now</button></div>
+ <div id="manualNavSourceFields" style="display:none">
+  <div class="field"><label>Latest NAV primary URL</label><input id="latestNavPrimary" type="url" maxlength="2048" value="${escapeHtml(ns.latest_nav_primary||'https://portal.amfiindia.com/spages/NAVAll.txt')}"><div class="hint">AMFI latest NAVAll.txt endpoint.</div></div>
+  <div class="field"><label>Latest NAV backup URL (optional)</label><input id="latestNavBackup" type="url" maxlength="2048" value="${escapeHtml(ns.latest_nav_backup||'')}"></div>
+  <div class="field"><label>Historical NAV primary URL</label><input id="historicalNavPrimary" type="text" inputmode="url" autocomplete="url" maxlength="2048" value="${escapeHtml(ns.historical_nav_primary||'https://portal.amfiindia.com/DownloadNAVHistoryReport_Po.aspx?frmdt={date}')}"><div class="hint">Keep the {date} placeholder. The app replaces it with DD-MMM-YYYY.</div></div>
+  <div class="field"><label>Historical NAV backup URL (optional)</label><input id="historicalNavBackup" type="text" inputmode="url" autocomplete="url" maxlength="2048" value="${escapeHtml(ns.historical_nav_backup||'')}"></div>
+ </div>
  <div class="form-actions"><button type="button" class="secondary" onclick="closeModal()">Cancel</button><button type="submit" class="primary">Save Settings</button></div></form>`);
  document.getElementById('refreshInterval').value=String(mins);
  document.getElementById('niftyInterval').value=String([0,1,5,10,15,30,60].includes(niftyMins)?niftyMins:1);
+ document.getElementById('navSourceMode').value=ns.mode==='manual'?'manual':'remote';
+ toggleNavSourceMode();
 }
 window.openSettings=openSettings;
+function toggleNavSourceMode(){
+ const mode=document.getElementById('navSourceMode')?.value||'remote';
+ const remote=document.getElementById('remoteNavSourceFields');
+ const manual=document.getElementById('manualNavSourceFields');
+ if(remote)remote.style.display=mode==='remote'?'grid':'none';
+ if(manual)manual.style.display=mode==='manual'?'grid':'none';
+}
+window.toggleNavSourceMode=toggleNavSourceMode;
+async function checkRemoteNavSources(){
+ const button=document.querySelector('#remoteNavSourceFields button');
+ if(button)button.disabled=true;
+ try{
+  const result=await api('./api/nav-sources/check',{method:'POST',body:JSON.stringify({})});
+  const source=result.nav_source||{};
+  alert(`Remote NAV configuration checked. Revision: ${result.revision||0}. ${source.remote_error||'Configuration is valid.'}`);
+  await openSettings();
+ }catch(err){alert('Remote NAV configuration check failed: '+err.message)}
+ finally{if(button)button.disabled=false;}
+}
+window.checkRemoteNavSources=checkRemoteNavSources;
 async function saveSettings(e){
  e.preventDefault();
  try{
    const mins=Number(document.getElementById('refreshInterval').value);
    const niftyMins=Number(document.getElementById('niftyInterval').value);
-   appSettings=await api('./api/settings',{method:'POST',body:JSON.stringify({refresh_interval_minutes:mins,nifty_poll_interval_minutes:niftyMins})});
+   const payload={
+    refresh_interval_minutes:mins,
+    nifty_poll_interval_minutes:niftyMins,
+    nav_source_mode:document.getElementById('navSourceMode').value,
+    latest_nav_primary:document.getElementById('latestNavPrimary')?.value||'',
+    latest_nav_backup:document.getElementById('latestNavBackup')?.value||'',
+    historical_nav_primary:document.getElementById('historicalNavPrimary')?.value||'',
+    historical_nav_backup:document.getElementById('historicalNavBackup')?.value||''
+   };
+   appSettings=await api('./api/settings',{method:'POST',body:JSON.stringify(payload)});
    closeModal();
    renderRefreshInfo();
    renderMarketStatus(portfolio);
@@ -1016,6 +1249,7 @@ async function saveSettings(e){
  }catch(err){alert(err.message)}
 }
 window.saveSettings=saveSettings;
+
 function exitApp(){
   if (window.history.length > 1) {
     window.history.back();
@@ -1059,4 +1293,4 @@ function setupHeaderActions(){
 setupHeaderActions();
 applyTheme(getTheme());
 document.getElementById('themeBtn')?.addEventListener('click',toggleTheme);document.getElementById('settingsBtn').addEventListener('click',openSettings);document.getElementById('exitBtn').addEventListener('click',exitApp);document.getElementById('addInvestorMenuBtn')?.addEventListener('click',()=>{togglePlusMenu(false);addInvestor();});document.getElementById('editUserBtn').addEventListener('click',editInvestor);document.getElementById('refreshBtn').addEventListener('click',refreshAndReload);
-document.getElementById('exportPngBtn')?.addEventListener('click',exportPortfolioPng);pollRefresh();document.getElementById('filterBox')?.addEventListener('input',onFundFilterChange);document.getElementById('sipFilter')?.addEventListener('change',onFundFilterChange);document.getElementById('returnsFilter')?.addEventListener('change',onFundFilterChange);document.getElementById('metricFilter')?.addEventListener('change',onFundFilterChange);document.getElementById('metricRelation')?.addEventListener('change',onFundFilterChange);document.getElementById('metricValue')?.addEventListener('input',handleMetricValueInput);document.getElementById('clearFiltersBtn')?.addEventListener('click',clearFundFilters);document.getElementById('filterToggleBtn')?.addEventListener('click',toggleFundFilters);['planFilter','optionFilter','categoryFilter'].forEach(id=>document.getElementById(id)?.addEventListener('change',onFundFilterChange));document.getElementById('portfolioTableTab')?.addEventListener('click',()=>setPortfolioTab('table'));document.getElementById('portfolioGraphsTab')?.addEventListener('click',()=>setPortfolioTab('graphs'));document.getElementById('buildGraphsBtn')?.addEventListener('click',buildGraphs);document.getElementById('selectAllGraphFundsBtn')?.addEventListener('click',()=>{graphSelectedFunds=(funds||[]).map(f=>Number(f.id));renderGraphFundPicker();});document.getElementById('clearGraphFundsBtn')?.addEventListener('click',()=>{graphSelectedFunds=[];renderGraphFundPicker();});document.querySelectorAll('#graphPeriodPicker button').forEach(b=>b.addEventListener('click',()=>{setGraphPeriod(b.dataset.period);}));document.getElementById('sortSelect').addEventListener('change',e=>setSort(e.target.value));document.getElementById('sortDirBtn').addEventListener('click',toggleSortDir);document.getElementById('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal()});setPortfolioTab(activePortfolioTab);load();setInterval(load,60000);
+document.getElementById('exportPngBtn')?.addEventListener('click',exportPortfolioPng);pollRefresh();document.getElementById('filterBox')?.addEventListener('input',onFundFilterChange);document.getElementById('sipFilter')?.addEventListener('change',onFundFilterChange);document.getElementById('returnsFilter')?.addEventListener('change',onFundFilterChange);document.getElementById('metricFilter')?.addEventListener('change',onFundFilterChange);document.getElementById('metricRelation')?.addEventListener('change',onFundFilterChange);document.getElementById('metricValue')?.addEventListener('input',handleMetricValueInput);document.getElementById('clearFiltersBtn')?.addEventListener('click',clearFundFilters);document.getElementById('filterToggleBtn')?.addEventListener('click',toggleFundFilters);['planFilter','optionFilter','categoryFilter'].forEach(id=>document.getElementById(id)?.addEventListener('change',onFundFilterChange));document.getElementById('portfolioTableTab')?.addEventListener('click',()=>setPortfolioTab('table'));document.getElementById('portfolioGraphsTab')?.addEventListener('click',()=>setPortfolioTab('graphs'));document.getElementById('buildGraphsBtn')?.addEventListener('click',buildGraphs);document.getElementById('buildMonthlyGraphBtn')?.addEventListener('click',buildMonthlyPortfolioGraph);document.getElementById('monthlyGraphPeriodPicker')?.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>setMonthlyGraphPeriod(b.dataset.period)));setMonthlyGraphPeriod(monthlyGraphPeriod);document.getElementById('selectAllGraphFundsBtn')?.addEventListener('click',()=>{graphSelectedFunds=(funds||[]).map(f=>Number(f.id));renderGraphFundPicker();});document.getElementById('clearGraphFundsBtn')?.addEventListener('click',()=>{graphSelectedFunds=[];renderGraphFundPicker();});document.querySelectorAll('#graphPeriodPicker button').forEach(b=>b.addEventListener('click',()=>{setGraphPeriod(b.dataset.period);}));document.getElementById('sortSelect').addEventListener('change',e=>setSort(e.target.value));document.getElementById('sortDirBtn').addEventListener('click',toggleSortDir);document.getElementById('modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal()});setPortfolioTab(activePortfolioTab);load();setInterval(load,60000);

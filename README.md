@@ -273,7 +273,7 @@ In the Mutual Fund Tracker web app:
 
 In the Import window, select **Copy AI conversion prompt**.
 
-Use this exact prompt with your AI assistant. Do not rewrite it unless you understand the schema and importer requirements.
+Use this exact prompt with your AI assistant. It preserves compact sip_blocks and stores each completed allotment as an exact compact [actual date, units, NAV] row, so the add-on does not reconstruct completed SIPs from scheduled dates. Do not rewrite it unless you understand the schema and importer requirements.
 
 ![Copy the AI conversion prompt](mutual-fund-tracker-src/docs/images/copy-ai-prompt.png)
 

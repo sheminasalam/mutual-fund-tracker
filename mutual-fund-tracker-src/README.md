@@ -128,7 +128,7 @@ options to select.*
 > extension using the investor name. Do not save a screenshot, Markdown
 > code block, or prose as the JSON file. The file should contain valid JSON only.
 
-| **AI RESPONSIBILITY:** The AI is being used to interpret the statement and produce the compact JSON. It should not be asked to calculate current NAVs, modify transaction values, or invent transactions. Mutual Fund Tracker remains responsible for validation, NAV handling, SIP reconciliation, merging, and database updates. |
+| **AI RESPONSIBILITY:** The AI interprets the statement and groups completed SIPs into compact sip_blocks. Each allotment is preserved as an exact [actual date, units, NAV] row; historical SIP dates, NAVs and units come from the statement, not schedule-based reconstruction. It must not calculate or invent missing financial values. Mutual Fund Tracker remains responsible for validation, current NAV handling, SIP reconciliation, merging, and database updates. |
 |------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 
 | **UNTRUSTED INPUT:** The JSON is an input document, not a trusted database export. Mutual Fund Tracker validates and previews it before writing to the database. Always review warnings and the investor/fund/SIP decisions before confirming. |
@@ -136,7 +136,7 @@ options to select.*
 
 ## What the AI should return
 
-The AI is used to interpret the CAMS/KFintech PDF and produce the compact import JSON. It should **not** invent transactions, change financial values, estimate missing amounts, or decide whether an unresolved recent SIP was executed. Mutual Fund Tracker performs validation, NAV handling, investor matching, merge logic, and recent-SIP reconciliation itself.
+The AI is used to interpret the CAMS/KFintech PDF and produce the v2 import JSON. Completed historical SIPs are grouped into compact sip_blocks, with each actual allotment preserved as a compact [date, units, NAV] row. The add-on never reconstructs new-format completed SIPs from the scheduled SIP day. The AI should **not** invent transactions, change financial values, estimate missing amounts, or decide whether an unresolved recent SIP was executed. Mutual Fund Tracker performs validation, investor matching, merge logic, and recent-SIP reconciliation itself.
 
 Treat the generated JSON as untrusted input and review the import preview before confirming.
 
@@ -244,11 +244,11 @@ holdings without creating a second investor for the same identity.
 
 # 7. SIP reconciliation during import
 
-The importer distinguishes ordinary historical statement reconstruction
-from a current/live SIP event. This distinction matters because the Home
-Assistant SIP Executed Today status is meant to represent current live
-executions, not arbitrary historical transactions reconstructed from an
-old statement.
+The importer distinguishes exact historical statement transactions
+from a current/live SIP event. Completed historical SIPs are imported
+with their statement allotment dates, NAVs and units. The Home Assistant
+SIP Executed Today status represents current live executions, not older
+historical transactions.
 
 | **Situation**                                             | **What the importer does**                                              | **SIP Executed Today**                                             |
 |-----------------------------------------------------------|-------------------------------------------------------------------------|--------------------------------------------------------------------|
@@ -347,8 +347,15 @@ transaction table as its own dedicated scrolling area.
 - Dark mode can be toggled from the top-right theme icon. The preference
   is kept in the browser.
 
-- Settings contains the NAV refresh interval and NIFTY update interval
-  controls.
+- Settings contains the NAV refresh interval, NIFTY update interval, and NAV source mode.
+- NAV sources can use the repository's remote AMFI endpoint configuration or manually entered primary/backup URLs.
+  Remote configuration is checked at startup and at most every six hours; the last-known-good configuration is retained if GitHub is unavailable.
+- Historical AMFI responses are validated before caching. Invalid/no-data responses are not cached, and historical dates are subject to a persistent 60-minute minimum request interval.
+- Month-to-date returns use the previous month's last available NAV; portfolio totals are hidden if the included holdings have different latest NAV or baseline dates.
+- PNG export dates are calculated from the funds included in that export.
+- The Graphs tab includes an all-holdings monthly chart for cashflow-adjusted profit/loss and Modified Dietz return; existing per-fund line charts are unchanged.
+  Short periods fill the chart width; longer periods scroll horizontally and reflow after the Graphs tab becomes visible. The headline portfolio value uses one common valuation cutoff across holdings. Clearing the individual line-chart selection still builds the all-holdings monthly chart.
+- Synthetic initial records without a reliable initial_date are excluded from external cashflows; the affected month is suppressed so the seeded value cannot appear as artificial profit.
 
 - The + menu provides Import JSON and Add Mutual Fund.
 
