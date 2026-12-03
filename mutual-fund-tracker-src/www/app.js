@@ -136,20 +136,12 @@ function getFilteredFunds(){
 function getVisibleFundsForExport(){return getFilteredFunds();}
 function aggregateRows(rows){
  const total={value:0,invested:0,profit:0,day_change:0,month_change:0,year_change:0};
- let monthIncomplete=false;
- let monthAlignment=null;
  for(const r of rows){
-  if(r?.month_change==null)monthIncomplete=true;
-  const monthAlignmentKey=`${r?.nav_date||''}|${r?.month_nav_date||''}`;
-  if(!r?.nav_date||!r?.month_nav_date)monthIncomplete=true;
-  if(monthAlignment!==null&&monthAlignment!==monthAlignmentKey)monthIncomplete=true;
-  if(monthAlignment===null)monthAlignment=monthAlignmentKey;
   for(const k of Object.keys(total)){const raw=r?.[k];if(raw==null||raw==='')continue;const v=Number(raw);if(Number.isFinite(v))total[k]+=v;}
  }
- if(monthIncomplete)total.month_change=null;
  total.profit_pct=total.invested?total.profit/total.invested*100:null;
  total.day_pct=(total.value-total.day_change)!==0?total.day_change/(total.value-total.day_change)*100:null;
- total.month_pct=monthIncomplete?null:((total.value-total.month_change)!==0?total.month_change/(total.value-total.month_change)*100:null);
+ total.month_pct=(total.value-total.month_change)!==0?total.month_change/(total.value-total.month_change)*100:null;
  total.xirr=null;
  return total;
 }
