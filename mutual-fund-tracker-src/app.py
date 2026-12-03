@@ -2087,9 +2087,6 @@ def build_portfolio(db: Database, profile_id=None):
     }
     portfolio_cash = []
     portfolio_dates = []
-    month_change_incomplete = False
-    month_alignment_key = None
-    month_alignment_mismatch = False
     today = date.today()
     for fund in funds:
         units = float(fund['units'] or 0)
@@ -2108,14 +2105,6 @@ def build_portfolio(db: Database, profile_id=None):
         profit = value - invested
         day_pct = (day_change / prev_value * 100.0) if prev_value else None
         month_pct = (month_change / month_value * 100.0) if month_change is not None and month_value else None
-        if month_change is None or not fund['last_nav_date'] or not fund['month_nav_date']:
-            month_change_incomplete = True
-        else:
-            current_month_alignment = (str(fund['last_nav_date']), str(fund['month_nav_date']))
-            if month_alignment_key is None:
-                month_alignment_key = current_month_alignment
-            elif month_alignment_key != current_month_alignment:
-                month_alignment_mismatch = True
         total_profit_pct = (profit / invested * 100.0) if invested else None
         txns = db.transactions(fund['id'])
         cfs = []
@@ -2139,9 +2128,7 @@ def build_portfolio(db: Database, profile_id=None):
         total['invested'] += invested
         total['profit'] += profit
         total['day_change'] += day_change
-        if month_change is None:
-            month_change_incomplete = True
-        else:
+        if month_change is not None:
             total['month_change'] += month_change
         total['year_change'] += year_change
         classification = classify_scheme_metadata(fund['scheme_name'], fund['scheme_category'], fund['scheme_type'])
@@ -2160,8 +2147,6 @@ def build_portfolio(db: Database, profile_id=None):
             'last_sip_cycle': fund['last_sip_cycle'], 'last_sip_nav_date': fund['last_sip_nav_date'],
             'error': fund['last_error']
         })
-    if month_change_incomplete or month_alignment_mismatch:
-        total['month_change'] = None
     total_pct = (total['profit'] / total['invested'] * 100.0) if total['invested'] else None
     portfolio_x = None
     if portfolio_cash and any(v < 0 for v in portfolio_cash) and total['value'] > 0:
