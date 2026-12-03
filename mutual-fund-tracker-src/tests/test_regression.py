@@ -1169,7 +1169,7 @@ class MonthToDateReferenceRegressionTests(TrackerTestBase):
         self.assertEqual(10.5, refreshed['last_nav'])
         self.assertEqual('2026-12-02', refreshed['last_nav_date'])
 
-    def test_portfolio_mtd_is_unavailable_when_nav_dates_are_not_aligned(self):
+    def test_portfolio_mtd_sums_fund_returns_when_nav_dates_are_not_aligned(self):
         first = self.add_fund(code='100001', name='Current Month Fund', sip_day=None, sip_amount=0, enabled=False)
         second = self.add_fund(code='100002', name='Lagging NAV Fund', sip_day=None, sip_amount=0, enabled=False)
         self.db.update_nav(first, {
@@ -1191,9 +1191,9 @@ class MonthToDateReferenceRegressionTests(TrackerTestBase):
         self.assertIsNotNone(portfolio['rows'][1]['month_change'])
         self.assertEqual('2026-11-30', portfolio['rows'][0]['month_nav_date'])
         self.assertEqual('2026-10-30', portfolio['rows'][1]['month_nav_date'])
-        self.assertIsNone(portfolio['total']['month_change'])
+        self.assertAlmostEqual(sum(float(row['month_change']) for row in portfolio['rows']), float(portfolio['total']['month_change']))
 
-    def test_portfolio_mtd_is_unavailable_if_any_holding_lacks_month_benchmark(self):
+    def test_portfolio_mtd_sums_available_fund_returns_if_another_holding_lacks_month_benchmark(self):
         first = self.add_fund(code='100001', name='Fund with benchmark', sip_day=None, sip_amount=0, enabled=False)
         second = self.add_fund(code='100002', name='New fund without benchmark', sip_day=None, sip_amount=0, enabled=False)
         common = {
@@ -1207,7 +1207,7 @@ class MonthToDateReferenceRegressionTests(TrackerTestBase):
         portfolio = app.build_portfolio(self.db, 1)
         self.assertIsNotNone(portfolio['rows'][0]['month_change'])
         self.assertIsNone(portfolio['rows'][1]['month_change'])
-        self.assertIsNone(portfolio['total']['month_change'])
+        self.assertAlmostEqual(float(portfolio['rows'][0]['month_change']), float(portfolio['total']['month_change']))
 
 
 class ImportedCashflowValidationTests(TrackerTestBase):
